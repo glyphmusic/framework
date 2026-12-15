@@ -145,6 +145,78 @@ impl Cursor {
 
 type ReadyStream = (Box<dyn AudioStream>, PcmChunk);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartMode {
+    Ranked,
+    Exact,
+    #[cfg(feature = "engine")]
+    Managed,
+}
+
+pub(crate) enum Resolved<T> {
+    Pcm(T),
+    #[cfg(feature = "engine")]
+    Embed(crate::Embed, Source),
+}
+
+impl<T> Resolved<T> {
+    fn pcm(self) -> T {
+        match self {
+            Self::Pcm(value) => value,
+            #[cfg(feature = "engine")]
+            Self::Embed(..) => unreachable!("only managed starts accept widgets"),
+        }
+    }
+}
+
+type Primed = (Box<dyn AudioStream>, Duration, PcmChunk);
+
+impl StartMode {
+    /// Resolve a candidate once under its startup budget. Only the managed
+    /// player can show a widget. PCM callers keep the provider's open path.
+    async fn prime(
+        self,
+        provider: &dyn Provider,
+        source: &Source,
+        started: Instant,
+    ) -> Result<Resolved<Primed>, ProviderError> {
+        let id = &source.track_id;
+        #[cfg(feature = "engine")]
+        if self == Self::Managed {
+            match provider.engine_track(id).await {
+                Ok(item) => {
+                    item.validate(provider.capabilities())?;
+                    if let crate::engine::PlaybackSource::Embed { provider, embed_id } = item.source
+                    {
+                        let widget = crate::Embed::new(provider, embed_id)
+                            .with_metadata(item.track.title, item.track.artist)
+                            .validated()
+                            .map_err(|_| ProviderError::Unavailable)?;
+                        return Ok(Resolved::Embed(widget, source.clone()));
+                    }
+                    return first_block(item.decode()?, started).await;
+                }
+                Err(ProviderError::Unavailable) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        first_block(provider.open(id).await?, started).await
+    }
+}
+
+async fn first_block(
+    mut stream: Box<dyn AudioStream>,
+    started: Instant,
+) -> Result<Resolved<Primed>, ProviderError> {
+    let opened = started.elapsed();
+    let first = stream
+        .next_chunk()
+        .await?
+        .ok_or(ProviderError::InvalidAudio)?
+        .validate()?;
+    Ok(Resolved::Pcm((stream, opened, first)))
+}
+
 /// Keep one decoded block covering the next frame, without letting the
 /// secondary source block the primary or queue a whole recording in RAM.
 struct Standby {
@@ -441,24 +513,33 @@ impl Framework {
         search: Search,
         row: usize,
     ) -> Result<Playback, StartError> {
-        self.follow(search, row).await
+        self.follow(search, row, StartMode::Ranked)
+            .await
+            .map(Resolved::pcm)
     }
 
     pub(crate) async fn follow(
         &self,
         mut search: impl Results + 'static,
         row: usize,
-    ) -> Result<Playback, StartError> {
-        let mut play = self.start_from_results(&mut search, row).await?;
-        let known = search.hits()[row].sources.len();
-        play.following = Some(Box::new(Following {
-            sdk: self.clone(),
-            search: Box::new(search),
-            row,
-            known,
-        }));
-        play.collect_ready();
-        Ok(play)
+        mode: StartMode,
+    ) -> Result<Resolved<Playback>, StartError> {
+        let mut result = self.start_from_results(&mut search, row, mode).await?;
+        match &mut result {
+            Resolved::Pcm(play) => {
+                let known = search.hits()[row].sources.len();
+                play.following = Some(Box::new(Following {
+                    sdk: self.clone(),
+                    search: Box::new(search),
+                    row,
+                    known,
+                }));
+                play.collect_ready();
+            }
+            #[cfg(feature = "engine")]
+            Resolved::Embed(..) => {}
+        }
+        Ok(result)
     }
 
     /// Open only the selected source, including explicit previews. No fallback.
@@ -468,20 +549,31 @@ impl Framework {
             None,
             Instant::now(),
             Vec::new(),
-            true,
+            StartMode::Exact,
         )
         .await
+        .map(Resolved::pcm)
     }
 
     /// Try known sources in configured priority order until one produces audio.
     /// Candidates from the same provider share its startup budget.
     pub async fn start(&self, hit: &Hit) -> Result<Playback, StartError> {
+        self.resolve(hit, StartMode::Ranked)
+            .await
+            .map(Resolved::pcm)
+    }
+
+    pub(crate) async fn resolve(
+        &self,
+        hit: &Hit,
+        mode: StartMode,
+    ) -> Result<Resolved<Playback>, StartError> {
         self.start_candidates(
             &hit.sources,
             hit.duration_ms,
             Instant::now(),
             Vec::new(),
-            false,
+            mode,
         )
         .await
     }
@@ -495,14 +587,17 @@ impl Framework {
         search: &mut Search,
         row: usize,
     ) -> Result<Playback, StartError> {
-        self.start_from_results(search, row).await
+        self.start_from_results(search, row, StartMode::Ranked)
+            .await
+            .map(Resolved::pcm)
     }
 
     async fn start_from_results(
         &self,
         search: &mut impl Results,
         row: usize,
-    ) -> Result<Playback, StartError> {
+        mode: StartMode,
+    ) -> Result<Resolved<Playback>, StartError> {
         let started = Instant::now();
         let mut attempts = Vec::new();
         let mut tried = 0;
@@ -514,7 +609,7 @@ impl Framework {
                 let new = &hit.sources[tried..];
                 tried = hit.sources.len();
                 match self
-                    .start_candidates(new, hit.duration_ms, started, attempts, false)
+                    .start_candidates(new, hit.duration_ms, started, attempts, mode)
                     .await
                 {
                     Ok(playback) => return Ok(playback),
@@ -533,12 +628,12 @@ impl Framework {
         expected_ms: Option<u64>,
         started: Instant,
         mut attempts: Vec<AttemptFailure>,
-        exact: bool,
-    ) -> Result<Playback, StartError> {
+        mode: StartMode,
+    ) -> Result<Resolved<Playback>, StartError> {
         for entry in &self.entries {
             match entry.provider.capabilities() {
                 Capabilities::MetadataOnly => continue,
-                Capabilities::Preview if !exact => continue,
+                Capabilities::Preview if mode != StartMode::Exact => continue,
                 _ => {}
             }
             let provider_started = Instant::now();
@@ -550,27 +645,22 @@ impl Framework {
                 if remaining.is_zero() {
                     break;
                 }
-                let prime = async {
-                    let mut stream = entry.provider.open(&source.track_id).await?;
-                    let opened = started.elapsed();
-                    let first = stream
-                        .next_chunk()
-                        .await?
-                        .ok_or(ProviderError::InvalidAudio)?
-                        .validate()?;
-                    Ok((stream, opened, first))
-                };
+                let prime = mode.prime(entry.provider.as_ref(), source, started);
                 match timeout(remaining, prime)
                     .await
                     .unwrap_or(Err(ProviderError::Timeout))
                 {
-                    Ok((stream, opened_after, first)) => {
+                    #[cfg(feature = "engine")]
+                    Ok(Resolved::Embed(widget, source)) => {
+                        return Ok(Resolved::Embed(widget, source))
+                    }
+                    Ok(Resolved::Pcm((stream, opened_after, first))) => {
                         let backups = self
                             .ranked(sources)
                             .skip_while(|c| c.source != *source)
                             .skip(1)
                             .collect();
-                        return Ok(Playback {
+                        return Ok(Resolved::Pcm(Playback {
                             source: source.clone(),
                             opened_after,
                             failed_attempts: attempts,
@@ -591,7 +681,7 @@ impl Framework {
                             switches: Vec::new(),
                             first: Some(first),
                             stream: Some(stream),
-                        });
+                        }));
                     }
                     Err(error) => attempts.push(AttemptFailure {
                         source: source.clone(),

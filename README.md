@@ -63,14 +63,17 @@ Read `state()` on each render or use `subscribe()` for a Tokio watch receiver. C
 | Navigate | `player.previous()`, `player.next()`, `player.play_at(index)` |
 | Scrub | `player.seek(Duration::from_secs(30))` |
 | Repeat | `player.set_repeat(Repeat::One)`, `Repeat::All` or `Repeat::Off` |
+| Crossfade | `player.set_crossfade(Duration::from_secs(4))` |
+| Play an official widget | `player.play(Embed::youtube(video_id))` or `player.play(Embed::soundcloud(track_url))` |
 | Stop and clear the queue | `player.stop()` |
 
 Use `state.queue`, `index`, `duration`, `volume`, `source` and the 32 values in `spectrum` for the player view. Position follows frames consumed by the mixer. Hardware latency is additional. Files use the filename as the title and seek through the Glyph decoder. Provider streams reopen and decode up to the requested position, which can take time and bandwidth. A failed track remains selected with `Status::Failed` and `state.error`. Call `resume()` to retry or `next()` to skip. Dropping the last handle stops playback.
 
-The [player example](examples/player.rs) plays local files in order without an app runtime.
+The [player example](examples/player.rs) plays local files and optional widgets in order without an app runtime.
 
 ```sh
 cargo run --locked --features engine --example player -- first.wav second.mp3
+cargo run --locked --features engine --example player -- first.wav second.mp3 --youtube M7lc1UVf-VE
 ```
 
 | Cargo features | What you get |
@@ -81,7 +84,34 @@ cargo run --locked --features engine --example player -- first.wav second.mp3
 | `app` | `engine` and `online` together, including `Player::online()` |
 | `device` | `online` and short audio diagnostics for the live examples |
 
-The managed player sends PCM through Glyph's equalizer and analyzer to the default output. Use the native controller below for visible embeds, gapless preloading, crossfade, output selection and native effects. The [platform requirements](#glyph-audio-engine) apply to both players. Supply authorized local files and observe each catalog's credit and license requirements.
+The managed player sends PCM through Glyph's equalizer and analyzer to the default output. Use the native controller below for manual gapless preloading, output selection and native effects. The [platform requirements](#glyph-audio-engine) apply to both players. Supply authorized local files and observe each catalog's credit and license requirements.
+
+## Crossfade and embeds
+
+The `engine` and `app` features both support mixed queues. Use the same buttons for files, catalog hits and official widgets.
+
+```rust
+use glyph_framework::{Embed, Player, QueueItem};
+use std::time::Duration;
+
+fn start_mix(player: &Player, video_id: &str, track_url: &str) {
+    player.set_crossfade(Duration::from_secs(4));
+    player.play_queue([
+        QueueItem::File("first.wav".into()),
+        QueueItem::File("second.flac".into()),
+        Embed::youtube(video_id).into(),
+        Embed::soundcloud(track_url).into(),
+    ]);
+}
+```
+
+Crossfade defaults to off. While a PCM track with a known duration plays, Glyph prepares one successor shortly before the overlap. The gain ramps follow the incoming audio frames. Pause, resume and volume apply to both songs. `state.index` switches to the incoming song and `state.fading_from` identifies the outgoing song during the overlap. The maximum is 20 seconds, shortened for short songs or late starts. Set `Duration::ZERO` to disable future overlaps. An unknown end time or a successor that is still loading gives a sequential transition.
+
+For one widget, call `player.play_embed(ProviderId::YouTube, video_id)` with `ProviderId` from `glyph_framework::engine`. You can also use `player.enqueue(Embed::soundcloud(track_url).with_metadata(title, artist))`. YouTube accepts video IDs and HTTPS links. SoundCloud accepts numeric track IDs and HTTPS links. Registered full-playback providers can supply `PlaybackSource::Embed` from `engine_track` in the same ranked search as other recordings. Built-in searches keep their existing catalogs.
+
+Widgets play visibly through the official YouTube IFrame or SoundCloud Widget API. Their audio stays inside the widget, so transitions involving a widget run in sequence and its spectrum stays at zero. Use `state.embed` to identify the active widget. Its reported position, duration, pause and end events update the normal state and queue. Playback depends on provider availability, embedding permissions and autoplay rules.
+
+By default Glyph opens a mini-player on Windows or a visible browser page where needed. For a child webview on Windows or macOS, call `player.attach_embed_host(parent)?` on your UI thread before the first widget, keep the parent alive and call `player.set_embed_bounds(x, y, width, height)` when layout changes. On macOS call `player.pump_embed()` each frame on that thread.
 
 ## Glyph audio engine
 

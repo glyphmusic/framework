@@ -1,13 +1,14 @@
-use super::{PlayerError, PlayerState, QueueItem, Repeat, SearchUpdates, Status};
+use super::{Embed, PlayerError, PlayerState, QueueItem, Repeat, SearchUpdates, Status};
 use crate::{
     engine::{Decoded, Processing, SPECTRUM_BANDS},
+    playback::{Resolved, StartMode},
     AudioStream, Framework, PcmChunk, ProviderError, Source,
 };
 use rodio::{mixer::Mixer, ChannelCount, DeviceSinkBuilder, MixerDeviceSink, SampleRate};
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -80,6 +81,21 @@ struct Packet {
 struct Progress {
     frames: AtomicU64,
     visual: Mutex<Visual>,
+    fade_in_frames: AtomicU64,
+    fade_to: OnceLock<Arc<Progress>>,
+}
+
+impl Progress {
+    // Both sides use the incoming media clock. A pause or underrun freezes
+    // the ramp, and different sample rates still share the same transition.
+    fn gain(&self) -> f32 {
+        let length = self.fade_in_frames.load(Ordering::Relaxed);
+        if length == 0 {
+            return 1.0;
+        }
+        let fraction = self.frames.load(Ordering::Relaxed).min(length) as f32 / length as f32;
+        fraction * fraction * (3.0 - 2.0 * fraction)
+    }
 }
 
 /// One continuous source lets the mixer resample across decoder block boundaries.
@@ -90,6 +106,7 @@ struct Signal {
     rate: SampleRate,
     channels: ChannelCount,
     silence: u16,
+    gain: f32,
     progress: Arc<Progress>,
 }
 
@@ -132,6 +149,16 @@ impl Iterator for Signal {
                 Err(mpsc::error::TryRecvError::Disconnected) => return None,
             }
         }
+        if self
+            .samples
+            .len()
+            .is_multiple_of(self.channels.get() as usize)
+        {
+            self.gain = self.progress.gain();
+            if let Some(next) = self.progress.fade_to.get() {
+                self.gain *= 1.0 - next.gain();
+            }
+        }
         let sample = self.samples.next()?;
         if self
             .samples
@@ -140,14 +167,14 @@ impl Iterator for Signal {
         {
             self.progress.frames.fetch_add(1, Ordering::Relaxed);
         }
-        Some(rodio::Sample::from(sample) / 32768.0)
+        Some(rodio::Sample::from(sample) * self.gain / 32768.0)
     }
 }
 
 /// Each selection owns a distinct decoder and output queue. Replacing it drops
 /// the receiver and aborts even a pending provider open or stalled stream read.
 pub(super) struct Session {
-    job: JoinHandle<Result<(), PlayerError>>,
+    job: JoinHandle<Result<Update, PlayerError>>,
     pending: Option<(mpsc::Receiver<Packet>, rodio::queue::SourcesQueueOutput)>,
     player: rodio::Player,
     progress: Arc<Progress>,
@@ -155,6 +182,13 @@ pub(super) struct Session {
     rate: u32,
     tick: Interval,
     drain_until: Option<Instant>,
+    fade_in: Duration,
+}
+
+pub(super) enum Update {
+    Progress,
+    Ended,
+    Embed(Embed, Option<Source>),
 }
 
 impl Drop for Session {
@@ -183,7 +217,27 @@ impl Session {
             rate: 0,
             tick,
             drain_until: None,
+            fade_in: Duration::ZERO,
         }
+    }
+
+    pub(super) fn ready_for_overlap(&self) -> bool {
+        self.pending.as_ref().is_some_and(|(rx, _)| !rx.is_empty())
+    }
+
+    pub(super) fn overlap(&self, incoming: &mut Self, duration: Duration) {
+        incoming.fade_in = duration;
+        // Until activation establishes the sample rate, keep the old song at full gain.
+        incoming
+            .progress
+            .fade_in_frames
+            .store(u64::MAX, Ordering::Relaxed);
+        let _ = self.progress.fade_to.set(incoming.progress.clone());
+    }
+
+    pub(super) fn faded_in(&self) -> bool {
+        self.progress.frames.load(Ordering::Relaxed)
+            >= self.progress.fade_in_frames.load(Ordering::Relaxed)
     }
 
     pub(super) fn set_paused(&self, paused: bool) -> Status {
@@ -204,18 +258,25 @@ impl Session {
         self.player.set_volume(volume);
     }
 
-    /// Returns true only once the mixer has consumed the last buffered block.
+    /// Only advance once the mixer has consumed the last buffered block.
     pub(super) async fn update(
         &mut self,
         device: &mut Device,
         state: &mut PlayerState,
-    ) -> Result<bool, PlayerError> {
+    ) -> Result<Update, PlayerError> {
         if let Some((rx, _)) = &mut self.pending {
             if let Some(first) = rx.recv().await {
                 let (rx, output) = self.pending.take().unwrap();
                 let chunk = first.chunk;
                 self.rate = chunk.sample_rate_hz;
                 state.duration = first.duration.or(state.duration);
+                let fade = state
+                    .duration
+                    .map_or(self.fade_in, |d| self.fade_in.min(d / 2));
+                self.progress.fade_in_frames.store(
+                    (fade.as_secs_f64() * f64::from(self.rate)).round() as u64,
+                    Ordering::Relaxed,
+                );
                 state.source = first.visual.source.clone();
                 *self.progress.visual.lock().unwrap() = first.visual;
                 let signal = Signal {
@@ -224,13 +285,14 @@ impl Session {
                     rate: SampleRate::new(self.rate).unwrap(),
                     channels: ChannelCount::new(chunk.channels).unwrap(),
                     silence: 0,
+                    gain: 1.0,
                     progress: self.progress.clone(),
                 };
                 self.set_volume(state.volume);
                 state.status = self.set_paused(state.status == Status::Paused);
                 self.player.append(signal);
                 device.mixer()?.add(output);
-                return Ok(false);
+                return Ok(Update::Progress);
             }
         } else {
             loop {
@@ -265,13 +327,12 @@ impl Session {
                     }
                     break;
                 }
-                return Ok(false);
+                return Ok(Update::Progress);
             }
         }
         (&mut self.job)
             .await
-            .map_err(|_| ProviderError::TaskFailed)??;
-        Ok(true)
+            .map_err(|_| ProviderError::TaskFailed)?
     }
 }
 
@@ -281,8 +342,9 @@ async fn decode(
     offset: Duration,
     results: SearchUpdates,
     tx: mpsc::Sender<Packet>,
-) -> Result<(), PlayerError> {
+) -> Result<Update, PlayerError> {
     match item {
+        QueueItem::Embed(widget) => return Ok(Update::Embed(widget.validated()?, None)),
         QueueItem::File(path) => {
             let (mut decoder, duration) = Decoded::file(path, offset).await?;
             let mut processing = None;
@@ -312,9 +374,13 @@ async fn decode(
                     && row.artist == hit.artist
                     && row.title == hit.title
             });
-            let mut playback = match row {
-                Some(row) => sdk.follow(results, row).await?,
-                None => sdk.start(&hit).await?,
+            let resolved = match row {
+                Some(row) => sdk.follow(results, row, StartMode::Managed).await?,
+                None => sdk.resolve(&hit, StartMode::Managed).await?,
+            };
+            let mut playback = match resolved {
+                Resolved::Pcm(playback) => playback,
+                Resolved::Embed(widget, source) => return Ok(Update::Embed(widget, Some(source))),
             };
             let mut seeking = !offset.is_zero();
             playback.enable_processing();
@@ -348,5 +414,5 @@ async fn decode(
             }
         }
     }
-    Ok(())
+    Ok(Update::Ended)
 }

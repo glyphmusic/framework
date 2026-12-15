@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Crossfade consecutive files and PCM streams with automatic preloading, synchronized volume ramps and a shared pause control.
+* Play official YouTube and SoundCloud widgets from the same queue, including ranked provider hits. Host the widget in an app window or use the visible standalone player.
 * Add a background `Player` with local file playback, playlist controls, automatic queue advancement, repeat, seek, volume and UI snapshots including spectrum and errors.
 * Enable `app` for a player with four built-in online catalogs. Keep showing incremental results during playback and use late matching sources for automatic recovery.
 * Run the [player example](examples/player.rs) without an application-owned async runtime or audio callback.

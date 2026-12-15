@@ -1,18 +1,36 @@
 //! A synchronous player with no app runtime or audio callback.
-use glyph_framework::{Player, QueueItem, Status};
+use glyph_framework::{Embed, Player, QueueItem, Status};
 use std::time::Duration;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let files: Vec<_> = std::env::args_os()
-        .skip(1)
-        .map(|p| QueueItem::File(p.into()))
-        .collect();
-    if files.is_empty() {
-        return Err("pass one or more local audio files".into());
+    let mut args = std::env::args_os().skip(1);
+    let mut queue = Vec::new();
+    while let Some(arg) = args.next() {
+        queue.push(match arg.to_str() {
+            Some("--youtube") => Embed::youtube(
+                args.next()
+                    .ok_or("missing video ID")?
+                    .into_string()
+                    .map_err(|_| "invalid video ID")?,
+            )
+            .into(),
+            Some("--soundcloud") => Embed::soundcloud(
+                args.next()
+                    .ok_or("missing track URL")?
+                    .into_string()
+                    .map_err(|_| "invalid track URL")?,
+            )
+            .into(),
+            _ => QueueItem::File(arg.into()),
+        });
+    }
+    if queue.is_empty() {
+        return Err("pass local audio files, --youtube VIDEO_ID or --soundcloud TRACK_URL".into());
     }
     let player = Player::new()?;
     player.set_volume(0.15);
-    player.play_queue(files);
+    player.set_crossfade(Duration::from_secs(3));
+    player.play_queue(queue);
 
     // In a GUI this would be a render callback. Playback runs independently.
     let mut previous = None;

@@ -19,7 +19,7 @@ use std::{sync::Arc, time::Duration};
 pub use async_trait::async_trait;
 pub use playback::{AttemptFailure, AudioStream, PcmChunk, Playback, SourceSwitch, StartError};
 #[cfg(feature = "engine")]
-pub use player::{Player, PlayerError, PlayerState, QueueItem, Repeat, SearchState, Status};
+pub use player::{Embed, Player, PlayerError, PlayerState, QueueItem, Repeat, SearchState, Status};
 pub use search::{Search, SearchEvent};
 use thiserror::Error;
 

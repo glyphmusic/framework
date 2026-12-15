@@ -10,7 +10,7 @@ readme = "README.md"
 description = "Multi-provider music search, streaming and a UI-ready audio player"
 
 [features]
-engine = ["dep:glyph-audio", "dep:glyph-protocol", "dep:rodio", "tokio/macros"]
+engine = ["dep:glyph-audio", "dep:glyph-protocol", "dep:rodio", "dep:url", "dep:raw-window-handle", "tokio/macros"]
 app = ["engine", "online"]
 online = ["dep:reqwest", "dep:serde_json", "dep:symphonia", "dep:httpdate"]
 device = ["online", "dep:cpal"]
@@ -21,6 +21,8 @@ glyph-protocol = { git = "https://github.com/glyphmusic/apps", rev = "b00296cbfd
 httpdate = { version = "1", optional = true }
 cpal = { version = "0.18", optional = true }
 rodio = { version = "0.23", default-features = false, features = ["playback"], optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+url = { version = "2", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
 serde_json = { version = "1", optional = true }
 symphonia = { version = "0.5.5", default-features = false, features = ["ogg", "vorbis", "mp3"], optional = true }

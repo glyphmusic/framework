@@ -28,6 +28,35 @@ impl Provider for Catalog {
         }])
     }
 
+    async fn engine_track(&self, id: &str) -> Result<crate::engine::EngineTrack, ProviderError> {
+        use crate::engine::{EngineTrack, PlaybackSource, ProviderId, Track};
+        if self.0 != "main" || id != "widget" {
+            return Err(ProviderError::Unavailable);
+        }
+        let provider = ProviderId::YouTube;
+        Ok(EngineTrack {
+            track: Track {
+                id: id.into(),
+                source: provider,
+                title: id.into(),
+                artist: "Example".into(),
+                album: None,
+                duration_ms: Some(200),
+                cover_url: None,
+                isrc: None,
+                permalink: None,
+                external_ids: Default::default(),
+                explicit: false,
+                explicit_rating: None,
+                popularity: None,
+            },
+            source: PlaybackSource::Embed {
+                provider,
+                embed_id: "https://youtu.be/123456789ab".into(),
+            },
+        })
+    }
+
     async fn open(&self, id: &str) -> Result<Box<dyn AudioStream>, ProviderError> {
         if id == "slow" {
             self.1.store(true, Ordering::SeqCst);
@@ -159,4 +188,74 @@ async fn output_drains_recovered_frames_before_advancing_and_stop_cancels_the_qu
     player.stop();
     wait(&player, |s| s.status == Status::Idle && s.queue.is_empty()).await;
     assert!(audio.take(24000).all(|s| s == 0.0));
+}
+
+#[tokio::test]
+async fn crossfade_mixes_both_recordings_on_the_incoming_frame_clock() {
+    let (player, mut audio, _) = setup();
+    let a = search(&player, "a").await;
+    let b = search(&player, "b").await;
+    player.set_crossfade(Duration::from_millis(100));
+    player.play_queue([a, b]);
+    wait(&player, |s| s.status == Status::Playing).await;
+    // At 100 ms the outgoing recording changes its left channel from
+    // 1/32 to 1/16. The incoming recording starts at 1/32 again.
+    let first: Vec<_> = audio.by_ref().take(9600).collect();
+    assert_eq!(first, [0.03125, -0.03125].repeat(4800));
+    wait(&player, |s| {
+        s.index == Some(1) && s.status == Status::Playing && s.fading_from == Some(0)
+    })
+    .await;
+    let mixed: Vec<_> = audio.by_ref().take(9600).collect();
+    for (i, frame) in mixed.as_chunks::<2>().0.iter().enumerate() {
+        let t = i as f32 / 4800.0;
+        let incoming = t * t * (3.0 - 2.0 * t);
+        assert!(
+            (frame[0] - (2.0 - incoming) / 32.0).abs() < 0.0001,
+            "{i}: {frame:?}"
+        );
+        assert!((frame[1] + 0.03125).abs() < 0.0001);
+    }
+    wait(&player, |s| {
+        s.position.as_millis() == 100 && s.fading_from.is_none()
+    })
+    .await;
+    assert_eq!(
+        audio.by_ref().take(9600).collect::<Vec<_>>(),
+        [0.0625, -0.03125].repeat(4800)
+    );
+    audio.next();
+    wait(&player, |s| s.status == Status::Ended).await;
+}
+
+#[tokio::test]
+async fn paused_queue_transitions_resolve_ranked_widgets_without_starting_them() {
+    let (player, mut audio, _) = setup();
+    let pcm = search(&player, "local").await;
+    let widget = search(&player, "widget").await;
+    player.set_crossfade(Duration::from_secs(2));
+    player.play_queue([pcm.clone(), widget, pcm]);
+    wait(&player, |s| s.status == Status::Playing).await;
+    player.pause();
+    player.seek(Duration::from_millis(200));
+    let state = wait(&player, |s| s.status == Status::Paused && s.embed.is_some()).await;
+    assert_eq!(state.index, Some(1));
+    assert_eq!(state.fading_from, None);
+    assert_eq!(state.source.unwrap().track_id, "widget");
+    assert_eq!(state.embed.unwrap().id, "123456789ab");
+    player.seek(Duration::from_millis(200));
+    wait(&player, |s| {
+        s.index == Some(2) && s.status == Status::Paused && s.source.is_some()
+    })
+    .await;
+    assert!(player.state().embed.is_none());
+    assert!(audio.by_ref().take(4000).all(|s| s == 0.0));
+    player.play(Embed::soundcloud(
+        "https://soundcloud.com.example.org/user/track",
+    ));
+    let state = wait(&player, |s| s.status == Status::Failed).await;
+    assert!(matches!(
+        state.error.as_deref(),
+        Some(PlayerError::Embed(_))
+    ));
 }
