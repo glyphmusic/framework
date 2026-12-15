@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+* Add the optional Glyph Apps audio engine, native playback controls, decoding and a searchable catalog for resolved tracks.
+* Apply Glyph's equalizer and 32-band spectrum analyzer to PCM playback across source switches.
+
 ## 0.1.0 (2026-12-15)
 
 First standalone release of Glyph Framework for Rust.

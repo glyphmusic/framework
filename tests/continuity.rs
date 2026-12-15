@@ -112,6 +112,8 @@ async fn warm_and_cold_handoffs_preserve_exact_stereo_frames_across_two_failures
         let mut search = sdk.search("title");
         while search.next().await.is_some() {}
         let mut play = sdk.start(&search.hits()[0]).await.unwrap();
+        #[cfg(feature = "engine")]
+        play.enable_processing();
         if warm {
             play.enable_standby();
         }

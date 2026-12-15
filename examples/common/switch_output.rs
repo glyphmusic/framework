@@ -14,7 +14,7 @@ use std::time::Duration;
 pub struct Output {
     _stream: cpal::Stream,
     suffix: Arc<OnceLock<Vec<f32>>>,
-    events: Receiver<Result<usize, cpal::StreamError>>,
+    events: Receiver<Result<usize, cpal::Error>>,
     rate: usize,
 }
 
@@ -38,7 +38,7 @@ pub fn begin(before: &[i16]) -> Result<Output, Failure> {
     let config = format.config();
     let prefix = render(
         &before[before.len() - 4 * HZ * CHANNELS..],
-        config.sample_rate.0 as usize,
+        config.sample_rate as usize,
         true,
     );
     match format.sample_format() {
@@ -62,12 +62,12 @@ where
     let (tx, events) = sync_channel(3);
     let errors = tx.clone();
     let channels = config.channels as usize;
-    let rate = config.sample_rate.0 as usize;
+    let rate = config.sample_rate as usize;
     let end = prefix.len() + rate;
     let mut pos = 0;
     let mut missing = 0;
     let stream = device.build_output_stream(
-        config,
+        *config,
         move |data: &mut [T], _| {
             for frame in data.chunks_exact_mut(channels) {
                 let value = if pos < prefix.len() {

@@ -24,7 +24,7 @@ pub fn check(pcm: &[i16], rate: u32, channels: u16) -> Result<(), Failure> {
     let input = &mono[begin..];
     let len = (rate as usize / 2).min(input.len());
     let peak = input[..len].iter().map(|v| v.abs()).fold(1.0, f32::max);
-    let out_rate = config.sample_rate.0 as usize;
+    let out_rate = config.sample_rate as usize;
     let frames = len * out_rate / rate as usize;
     let clip = (0..frames)
         .map(|i| {
@@ -52,7 +52,7 @@ where
     let mut started = false;
     let setup = Instant::now();
     let stream = device.build_output_stream(
-        config,
+        *config,
         move |data: &mut [T], _| {
             for frame in data.chunks_exact_mut(channels) {
                 let value = clip.get(pos).copied().unwrap_or_default();
@@ -82,6 +82,6 @@ where
     std::thread::sleep(Duration::from_millis(150));
     drop(stream);
     eprintln!("Output {} Hz, {channels} channels, {count} frames, setup to signal {} us, play to signal {} us, callback span {} us",
-        config.sample_rate.0, (first-setup).as_micros(), (first-play).as_micros(), (last-first).as_micros());
+        config.sample_rate, (first-setup).as_micros(), (first-play).as_micros(), (last-first).as_micros());
     Ok(())
 }

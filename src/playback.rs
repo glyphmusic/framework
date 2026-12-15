@@ -187,6 +187,8 @@ pub struct Playback {
     first: Option<PcmChunk>,
     stream: Option<Box<dyn AudioStream>>,
     cursor: Cursor,
+    #[cfg(feature = "engine")]
+    processing: Option<Box<crate::engine::Processing>>,
     expected_ms: Option<u64>,
     backups: VecDeque<Candidate>,
     keep_warm: bool,
@@ -196,6 +198,26 @@ pub struct Playback {
 }
 
 impl Playback {
+    /// Run Glyph's equalizer and spectrum analyzer on delivered PCM. Filter
+    /// state survives source switches. EQ settings are shared with the player.
+    #[cfg(feature = "engine")]
+    pub fn enable_processing(&mut self) {
+        self.processing.get_or_insert_with(|| {
+            Box::new(crate::engine::Processing::new(
+                self.cursor.rate,
+                self.cursor.channels,
+            ))
+        });
+    }
+
+    /// The last 32 spectrum bands, or silence before processing starts.
+    #[cfg(feature = "engine")]
+    pub fn spectrum(&self) -> [f32; glyph_audio::SPECTRUM_BANDS] {
+        self.processing
+            .as_ref()
+            .map_or([0.0; glyph_audio::SPECTRUM_BANDS], |p| p.bands)
+    }
+
     /// Opt in to a second, synchronized network stream. This trades bandwidth
     /// and decoding work for a shorter interruption. Call once after startup.
     pub fn enable_standby(&mut self) {
@@ -266,6 +288,11 @@ impl Playback {
     }
 
     fn deliver(&mut self, chunk: PcmChunk) -> Result<Option<PcmChunk>, ProviderError> {
+        #[cfg(feature = "engine")]
+        let chunk = match self.processing.as_mut() {
+            Some(processing) => processing.process(chunk),
+            None => chunk,
+        };
         self.cursor.frame += (chunk.samples.len() / self.cursor.channels as usize) as u64;
         if let Some(standby) = &self.standby {
             standby.goal.send_replace((self.cursor.frame, false));
@@ -512,6 +539,8 @@ impl Framework {
                                 rate: first.sample_rate_hz,
                                 channels: first.channels,
                             },
+                            #[cfg(feature = "engine")]
+                            processing: None,
                             expected_ms,
                             read_timeout: entry.config.start_timeout,
                             backups,

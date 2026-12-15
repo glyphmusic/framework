@@ -6,6 +6,25 @@ A small Rust SDK for searching several music catalogs at once and starting playb
 
 The core has no HTTP or audio device dependency. The optional `online` feature adds four adapters, HTTPS streaming and decoding to interleaved signed 16-bit PCM. The `device` feature enables short output diagnostics in the live examples.
 
+## Glyph audio engine
+
+The optional `engine` feature uses the same [glyph-audio and glyph-protocol revision as Glyph Apps v0.19.3](https://github.com/glyphmusic/apps/tree/b00296cbfdf51eb91ef00adc7fe48052bbc6247b/crates/glyph-audio). For an unreleased checkout use `glyph-framework = { path = "../glyph-framework", features = ["engine"] }`. Version 0.1.0 predates this feature. Linux builds need ALSA development headers and pkg-config. Windows embeds need WebView2.
+
+The [engine example](examples/engine.rs) registers a cached recording, looks it up and either measures its spectrum without a device or plays it through the Glyph player.
+
+```sh
+cargo run --locked --features engine --example engine -- recording.wav
+cargo run --locked --features engine --example engine -- recording.wav play
+```
+
+Register an `engine::Catalog` of trusted `EngineTrack` values or implement `Provider::engine_track` to resolve IDs on demand. Only supply authorized paths and URLs. Keep opaque IDs separate from paths. Use a separate provider for previews.
+
+* **Native playback.** Create one `engine::PlayerController`, then call `sdk.engine_track(source).await?.load(&player)`. Call `preload(&player)` on the next item for gapless playback. The controller handles play, pause, seek, output devices, crossfade, volume, EQ, effects and spectrum. Watch `player.events()` for playback errors and track changes. The controller owns its queue and does not use the SDK's PCM recovery loop.
+* **PCM with automatic recovery.** The default provider implementation uses Glyph's decoder for streams and previews, producing 48 kHz stereo. Embeds require the visible native player. The decoder runs on a blocking worker with a bounded queue. Dropping playback closes the queue. An in-flight blocking read can finish after cancellation.
+* **Existing adapters.** The four online catalogs retain their own HTTP validation and decoding. They support PCM processing but do not expose native URLs. Call `playback.enable_processing()` on any PCM session to apply the shared Glyph EQ and read 32 bands from `playback.spectrum()` after each chunk. Configure process-wide EQ with `engine::eq::set(true, gains_db)`. Leave processing off for unmodified samples.
+
+This checkout pins Glyph's multichannel AAC decoder. Cargo only applies patches from the root workspace. Applications needing that decoder should copy the `[patch.crates-io]` entry from [Cargo.toml](Cargo.toml) into their root manifest.
+
 ## Independent sources and automatic recovery
 
 `Catalog::Incompetech` streams from the artist's site using a local index of four authorized Kevin MacLeod tracks. `Catalog::InternetArchive` searches the Internet Archive API for public CC BY 4.0 audio items, checks the license again at open and accepts one unambiguous original MP3. Media redirects stay on HTTPS under archive.org. Neither provider relies on Wikimedia. Credit artists and link the applicable license in your app.

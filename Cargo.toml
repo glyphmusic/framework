@@ -10,12 +10,15 @@ readme = "README.md"
 description = "Incremental multi-provider music search and ranked playback startup"
 
 [features]
+engine = ["dep:glyph-audio", "dep:glyph-protocol"]
 online = ["dep:reqwest", "dep:serde_json", "dep:symphonia", "dep:httpdate"]
 device = ["online", "dep:cpal"]
 
 [dependencies]
+glyph-audio = { git = "https://github.com/glyphmusic/apps", rev = "b00296cbfdf51eb91ef00adc7fe48052bbc6247b", optional = true }
+glyph-protocol = { git = "https://github.com/glyphmusic/apps", rev = "b00296cbfdf51eb91ef00adc7fe48052bbc6247b", optional = true }
 httpdate = { version = "1", optional = true }
-cpal = { version = "0.16", optional = true }
+cpal = { version = "0.18", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
 serde_json = { version = "1", optional = true }
 symphonia = { version = "0.5.5", default-features = false, features = ["ogg", "vorbis", "mp3"], optional = true }
@@ -24,8 +27,15 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt", "time", "sync"] }
 unicode-normalization = "0.1"
 
+[patch.crates-io]
+symphonia-codec-aac = { git = "https://github.com/glyphmusic/apps", rev = "b00296cbfdf51eb91ef00adc7fe48052bbc6247b" }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "test-util"] }
+
+[[example]]
+name = "engine"
+required-features = ["engine"]
 
 [[example]]
 name = "live"

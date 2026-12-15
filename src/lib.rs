@@ -4,6 +4,8 @@
 //! a Tokio runtime with time enabled, then pass a [`Hit`] to [`Framework::start`].
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "engine")]
+pub mod engine;
 #[cfg(feature = "online")]
 pub mod online;
 mod playback;
@@ -90,7 +92,21 @@ pub trait Provider: Send + Sync {
         }
     }
     async fn search(&self, query: &str) -> Result<Vec<Track>, ProviderError>;
+    /// Resolve a trusted provider-local ID for the Glyph player. Never treat a
+    /// caller-supplied ID as a file path or URL.
+    #[cfg(feature = "engine")]
+    async fn engine_track(&self, _track_id: &str) -> Result<engine::EngineTrack, ProviderError> {
+        Err(ProviderError::Unavailable)
+    }
+
     async fn open(&self, _track_id: &str) -> Result<Box<dyn AudioStream>, ProviderError> {
+        #[cfg(feature = "engine")]
+        {
+            let item = self.engine_track(_track_id).await?;
+            item.validate(self.capabilities())?;
+            item.decode()
+        }
+        #[cfg(not(feature = "engine"))]
         Err(ProviderError::Unavailable)
     }
 }
