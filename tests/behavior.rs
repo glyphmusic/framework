@@ -1,0 +1,403 @@
+use glyph_framework::{
+    async_trait, AudioStream, Framework, PcmChunk, Provider, ProviderConfig, ProviderError,
+    RegistrationError, Track,
+};
+use std::time::Duration;
+use tokio::time::{sleep, timeout, Instant};
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+fn track(id: &str) -> Track {
+    Track {
+        id: id.into(),
+        artist: "Nörth".into(),
+        title: "It's  Quiet!".into(),
+        duration_ms: Some(120_000),
+        isrc: None,
+    }
+}
+
+struct Stub {
+    name: &'static str,
+    search_ms: u64,
+    results: Result<Vec<Track>, ProviderError>,
+    open_ms: u64,
+    first_ms: u64,
+}
+
+fn stub(name: &'static str, delay: u64) -> Stub {
+    Stub {
+        name,
+        search_ms: delay,
+        results: Ok(vec![track(name)]),
+        open_ms: 2,
+        first_ms: 3,
+    }
+}
+
+fn config(priority: u16) -> ProviderConfig {
+    ProviderConfig {
+        priority,
+        search_timeout: ms(200),
+        start_timeout: ms(30),
+    }
+}
+
+#[async_trait]
+impl Provider for Stub {
+    fn id(&self) -> &str {
+        self.name
+    }
+
+    fn capabilities(&self) -> glyph_framework::Capabilities {
+        match self.name {
+            "preview" => glyph_framework::Capabilities::Preview,
+            "metadata" => glyph_framework::Capabilities::MetadataOnly,
+            _ => glyph_framework::Capabilities::FullPlayback,
+        }
+    }
+
+    async fn search(&self, query: &str) -> Result<Vec<Track>, ProviderError> {
+        assert_eq!(query, "song");
+        sleep(ms(self.search_ms)).await;
+        self.results.clone()
+    }
+
+    async fn open(&self, track_id: &str) -> Result<Box<dyn AudioStream>, ProviderError> {
+        assert!(
+            self.results
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|t| t.id == track_id),
+            "wrong provider-local ID"
+        );
+        sleep(ms(self.open_ms)).await;
+        if self.name == "reject" {
+            return Err(ProviderError::Unavailable);
+        }
+        Ok(Box::new(Blocks {
+            mode: self.name,
+            delay: self.first_ms,
+            count: 0,
+        }))
+    }
+}
+
+struct Blocks {
+    mode: &'static str,
+    delay: u64,
+    count: i16,
+}
+
+#[async_trait]
+impl AudioStream for Blocks {
+    async fn next_chunk(&mut self) -> Result<Option<PcmChunk>, ProviderError> {
+        sleep(ms(self.delay)).await;
+        self.count += 1;
+        match self.mode {
+            "eof" => return Ok(None),
+            "error" => return Err(ProviderError::Other("decode".into())),
+            _ if self.count > 2 => return Ok(None),
+            _ => {}
+        }
+        Ok(Some(PcmChunk {
+            sample_rate_hz: 48_000,
+            channels: if self.mode == "partial" { 2 } else { 1 },
+            samples: if self.mode == "empty" {
+                vec![]
+            } else {
+                vec![self.count]
+            },
+        }))
+    }
+}
+
+#[test]
+fn rejects_ambiguous_registration_and_zero_deadlines() {
+    let mut sdk = Framework::default();
+    sdk.register(stub("a", 0), config(1)).unwrap();
+    for id in ["a", " a ", "  "] {
+        assert_eq!(
+            sdk.register(stub(id, 0), config(1)),
+            Err(RegistrationError::InvalidId)
+        );
+    }
+    let mut bad = config(1);
+    bad.start_timeout = Duration::ZERO;
+    assert_eq!(
+        sdk.register(stub("b", 0), bad),
+        Err(RegistrationError::InvalidTimeout)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn starts_in_parallel_then_enriches_the_same_row() {
+    let mut sdk = Framework::default();
+    let mut slow = stub("slow", 100);
+    let mut alternate = track("slow");
+    alternate.artist = "  The NO\u{308}RTH feat. Guest ".into();
+    alternate.title = "ITS - quiet (Official Audio)".into();
+    alternate.duration_ms = Some(123_000);
+    slow.results = Ok(vec![alternate.clone(), alternate]);
+    sdk.register(slow, config(1)).unwrap();
+    sdk.register(stub("fast", 20), config(9)).unwrap();
+
+    let start = Instant::now();
+    let mut search = sdk.search("  song  ");
+    let early = timeout(ms(25), search.next()).await.unwrap().unwrap();
+    assert_eq!(early.provider, "fast");
+    assert_eq!(early.changed.unwrap(), [0]);
+    assert_eq!(search.hits()[0].sources.len(), 1);
+    assert_eq!(
+        sdk.start(&search.hits()[0]).await.unwrap().source.provider,
+        "fast"
+    );
+
+    let late = search.next().await.unwrap();
+    assert!(
+        start.elapsed() < ms(110),
+        "serial execution would take at least 120 ms"
+    );
+    assert_eq!(late.changed.unwrap(), [0]);
+    assert!(search.next().await.is_none());
+    assert_eq!(search.hits().len(), 1);
+    let hit = &search.hits()[0];
+    assert_eq!(hit.sources.len(), 2);
+    assert_eq!(hit.artist, "Nörth");
+    assert_eq!(sdk.start(hit).await.unwrap().source.provider, "slow");
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_and_failed_providers_do_not_hide_late_hits() {
+    let mut sdk = Framework::default();
+    let mut short = config(1);
+    short.search_timeout = ms(12);
+    sdk.register(stub("timeout", 100), short).unwrap();
+    let mut empty = stub("empty", 1);
+    empty.results = Ok(vec![]);
+    sdk.register(empty, config(2)).unwrap();
+    let mut bad = stub("error", 5);
+    bad.results = Err(ProviderError::Unavailable);
+    sdk.register(bad, config(3)).unwrap();
+    sdk.register(stub("ok", 50), config(4)).unwrap();
+    assert!(sdk.search("  ").next().await.is_none());
+    let mut search = sdk.search("song");
+    assert!(search.next().await.unwrap().changed.unwrap().is_empty());
+    assert_eq!(
+        search.next().await.unwrap().changed,
+        Err(ProviderError::Unavailable)
+    );
+    let timed_out = search.next().await.unwrap();
+    assert_eq!(timed_out.provider, "timeout");
+    assert_eq!(timed_out.changed, Err(ProviderError::Timeout));
+    assert_eq!(search.next().await.unwrap().changed.unwrap(), [0]);
+    assert!(search.next().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn merges_identifiers_but_keeps_conflicts_variants_and_long_edits() {
+    let mut base = track("base");
+    base.isrc = Some("us-abc-24-00001".into());
+    let mut alias = track("alias");
+    alias.title = "Different spelling".into();
+    alias.isrc = Some("USABC2400001".into());
+    let mut conflict = track("conflict");
+    conflict.isrc = Some("USABC2400002".into());
+    let mut live = track("live");
+    live.title.push_str(" (Live)");
+    let mut long = track("long");
+    long.duration_ms = Some(123_001);
+    let mut blank = track("blank");
+    blank.title.clear();
+    let mut other = blank.clone();
+    other.id = "other".into();
+    let mut catalog = stub("catalog", 1);
+    catalog.results = Ok(vec![
+        base,
+        alias,
+        conflict,
+        live,
+        long,
+        blank,
+        other,
+        track(""),
+    ]);
+    let mut sdk = Framework::default();
+    sdk.register(catalog, config(1)).unwrap();
+    let mut search = sdk.search("song");
+    assert_eq!(
+        search.next().await.unwrap().changed.unwrap(),
+        [0, 1, 2, 3, 4, 5]
+    );
+    assert_eq!(search.hits()[0].sources.len(), 2);
+    assert_eq!(search.hits()[0].isrc.as_deref(), Some("USABC2400001"));
+}
+
+async fn merged(sdk: &Framework) -> glyph_framework::Hit {
+    let mut search = sdk.search("song");
+    while let Some(event) = search.next().await {
+        event.changed.unwrap();
+    }
+    assert_eq!(search.hits().len(), 1);
+    search.hits()[0].clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_budget_covers_open_and_first_audio_then_falls_back() {
+    let mut sdk = Framework::default();
+    let mut slow = stub("slow", 5);
+    slow.open_ms = 20;
+    slow.first_ms = 20;
+    sdk.register(stub("backup", 1), config(99)).unwrap();
+    sdk.register(slow, config(1)).unwrap();
+    let hit = merged(&sdk).await;
+    let begin = Instant::now();
+    let mut playback = sdk.start(&hit).await.unwrap();
+    assert_eq!(playback.source.provider, "backup");
+    assert_eq!(playback.failed_attempts.len(), 1);
+    assert_eq!(playback.failed_attempts[0].source.track_id, "slow");
+    assert_eq!(playback.failed_attempts[0].error, ProviderError::Timeout);
+    assert!((ms(30)..ms(40)).contains(&playback.opened_after));
+    assert!(begin.elapsed() < ms(40));
+    let ready = Instant::now();
+    assert_eq!(playback.next_chunk().await.unwrap().unwrap().samples, [1]);
+    assert!(ready.elapsed().is_zero(), "primed block should be ready");
+    assert_eq!(playback.next_chunk().await.unwrap().unwrap().samples, [2]);
+    assert!(playback.next_chunk().await.unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn individual_open_deadlines_and_registration_order_break_ties() {
+    let mut sdk = Framework::default();
+    let mut short = config(1);
+    short.start_timeout = ms(5);
+    let mut stuck = stub("stuck", 3);
+    stuck.open_ms = 100;
+    sdk.register(stuck, short).unwrap();
+    sdk.register(stub("first", 10), config(2)).unwrap();
+    sdk.register(stub("second", 1), config(2)).unwrap();
+    let hit = merged(&sdk).await;
+    let playback = sdk.start(&hit).await.unwrap();
+    assert_eq!(playback.source.provider, "first");
+    assert_eq!(playback.failed_attempts[0].error, ProviderError::Timeout);
+    assert!(playback.opened_after < ms(12));
+}
+
+#[tokio::test(start_paused = true)]
+async fn multiple_ids_cannot_multiply_a_providers_deadline() {
+    let mut sdk = Framework::default();
+    let mut slow = stub("reject", 1);
+    slow.results = Ok(vec![track("id1"), track("id2"), track("id3")]);
+    slow.open_ms = 20;
+    sdk.register(slow, config(1)).unwrap();
+    sdk.register(stub("backup", 3), config(2)).unwrap();
+    let hit = merged(&sdk).await;
+    let playback = sdk.start(&hit).await.unwrap();
+    assert_eq!(playback.source.provider, "backup");
+    assert!(playback.opened_after < ms(40));
+    assert_eq!(playback.failed_attempts.len(), 2);
+    assert_eq!(
+        playback.failed_attempts[0].error,
+        ProviderError::Unavailable
+    );
+    assert_eq!(playback.failed_attempts[1].error, ProviderError::Timeout);
+    assert_eq!(playback.failed_attempts[1].source.track_id, "id2");
+}
+
+#[tokio::test(start_paused = true)]
+async fn exhausts_ranked_failures_and_returns_diagnostics() {
+    let mut sdk = Framework::default();
+    for (i, id) in ["reject", "eof", "empty", "partial", "error"]
+        .into_iter()
+        .enumerate()
+    {
+        sdk.register(stub(id, 1), config(i as u16)).unwrap();
+    }
+    let hit = merged(&sdk).await;
+    let err = sdk.start(&hit).await.err().unwrap();
+    assert_eq!(err.attempts.len(), 5);
+    assert_eq!(err.attempts[0].error, ProviderError::Unavailable);
+    for attempt in &err.attempts[1..4] {
+        assert_eq!(attempt.error, ProviderError::InvalidAudio);
+    }
+    assert_eq!(err.attempts[4].error, ProviderError::Other("decode".into()));
+    assert!(Framework::default()
+        .start(&hit)
+        .await
+        .err()
+        .unwrap()
+        .attempts
+        .is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn early_failure_waits_for_matching_row_without_replaying_failed_ids() {
+    let mut sdk = Framework::default();
+    sdk.register(stub("reject", 1), config(1)).unwrap();
+    let mut other = stub("unrelated", 10);
+    other.results.as_mut().unwrap()[0].title = "Another recording".into();
+    sdk.register(other, config(2)).unwrap();
+    sdk.register(stub("backup", 40), config(3)).unwrap();
+    let mut search = sdk.search("song");
+    let row = search.next().await.unwrap().changed.unwrap()[0];
+    let playback = sdk.start_from_search(&mut search, row).await.unwrap();
+    assert_eq!(playback.source.provider, "backup");
+    assert_eq!(playback.failed_attempts.len(), 1);
+    assert_eq!(playback.failed_attempts[0].source.provider, "reject");
+    assert!(playback.opened_after >= ms(35));
+    assert_eq!(search.hits().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_a_search_cancels_pending_work() {
+    use std::sync::Arc;
+    struct Waiting(Arc<()>);
+    #[async_trait]
+    impl Provider for Waiting {
+        fn id(&self) -> &str {
+            "waiting"
+        }
+        async fn search(&self, _: &str) -> Result<Vec<Track>, ProviderError> {
+            let _guard = self.0.clone();
+            std::future::pending().await
+        }
+        async fn open(&self, _: &str) -> Result<Box<dyn AudioStream>, ProviderError> {
+            unreachable!()
+        }
+    }
+    let marker = Arc::new(());
+    let mut sdk = Framework::default();
+    sdk.register(Waiting(marker.clone()), config(1)).unwrap();
+    let search = sdk.search("song");
+    drop(sdk);
+    sleep(ms(1)).await;
+    assert_eq!(Arc::strong_count(&marker), 3);
+    drop(search);
+    sleep(ms(1)).await;
+    assert_eq!(Arc::strong_count(&marker), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_playback_never_substitutes_a_preview_for_a_recording() {
+    let mut sdk = Framework::default();
+    for name in ["metadata", "preview", "full"] {
+        sdk.register(stub(name, 1), config(1)).unwrap();
+    }
+    let hit = merged(&sdk).await;
+    assert_eq!(sdk.start(&hit).await.unwrap().source.provider, "full");
+    let preview = hit
+        .sources
+        .iter()
+        .find(|s| s.provider == "preview")
+        .unwrap();
+    assert_eq!(sdk.start_exact(preview).await.unwrap().source, *preview);
+    let meta = hit
+        .sources
+        .iter()
+        .find(|s| s.provider == "metadata")
+        .unwrap();
+    assert!(sdk.start_exact(meta).await.is_err());
+}

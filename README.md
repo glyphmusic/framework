@@ -1,0 +1,147 @@
+# Glyph Framework
+
+[![CI](https://github.com/glyphmusic/framework/actions/workflows/ci.yml/badge.svg)](https://github.com/glyphmusic/framework/actions/workflows/ci.yml) [Release notes](CHANGELOG.md)
+
+A small Rust SDK for searching several music catalogs at once and starting playback from a ranked list of sources. A client can start with the first result or wait for more sources to appear on the same row.
+
+The core has no HTTP or audio device dependency. The optional `online` feature adds four adapters, HTTPS streaming and decoding to interleaved signed 16-bit PCM. The `device` feature enables short output diagnostics in the live examples.
+
+## Independent sources and automatic recovery
+
+`Catalog::Incompetech` streams from the artist's site using a local index of four authorized Kevin MacLeod tracks. `Catalog::InternetArchive` searches the Internet Archive API for public CC BY 4.0 audio items, checks the license again at open and accepts one unambiguous original MP3. Media redirects stay on HTTPS under archive.org. Neither provider relies on Wikimedia. Credit artists and link the applicable license in your app.
+
+The [switch example](examples/switch.rs) plays **[Monkeys Spinning Monkeys](https://incompetech.com/music/royalty-free/index.html?isrc=USUAN1400011) by Kevin MacLeod** from Incompetech and the [Internet Archive](https://archive.org/details/monkeys-spinning-monkeys), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The output check uses a shortened, attenuated, downmixed excerpt. See [measurements and limitations](SWITCH.md).
+
+```sh
+cargo run --release --locked --features online --example switch -- warm
+cargo run --release --locked --features online --example switch -- cold
+```
+
+With either mode, just keep reading `playback.next_chunk().await?`. The default opens the next source on failure. Calling `playback.enable_standby()` starts one extra stream and decoder for faster recovery. The cost is additional bandwidth and CPU. Both modes count complete frames across channel boundaries. They recover on read errors, a read timeout, malformed PCM or EOF more than one second before a known end when alternatives exist. `playback.switches` reports the trigger, old and new sources, frame number and recovery time.
+
+```rust
+use glyph_framework::{Framework, Playback, ProviderConfig};
+use glyph_framework::online::{Catalog, OnlineProvider};
+
+async fn start_recording() -> Result<Playback, Box<dyn std::error::Error>> {
+    let mut sdk = Framework::default();
+    for (catalog, priority) in [(Catalog::Incompetech, 1), (Catalog::InternetArchive, 2)] {
+        sdk.register(OnlineProvider::new(catalog)?, ProviderConfig {
+            priority,
+            start_timeout: std::time::Duration::from_secs(30),
+            ..Default::default()
+        })?;
+    }
+    let mut search = sdk.search("Monkeys Spinning Monkeys");
+    while let Some(event) = search.next().await {
+        for row in event.changed? {
+            if search.hits()[row].artist == "Kevin MacLeod" {
+                let mut playback = sdk.start_following(search, row).await?;
+                playback.enable_standby();
+                return Ok(playback);
+            }
+        }
+    }
+    Err("recording unavailable".into())
+}
+```
+
+`start_following` takes ownership of an unfinished search. Matching sources arriving after playback starts join the backup list on subsequent reads. Use `start_from_search` if you need to keep the search yourself, or `start` with a merged hit for a fixed set of providers.
+
+## Live search and playback
+
+```sh
+cargo run --locked --release --features online --example live -- 1
+```
+
+This makes real network requests to the Wikimedia Commons and Openverse APIs. The [live example](examples/live.rs) checks the two known IDs of a [CC0 Chopin recording](https://commons.wikimedia.org/wiki/File:Frederic_Chopin_Piano_Sonata_No.2_in_B_flat_minor_Op35_-_III_Marche_Funebre.ogg). It verifies at least two seconds of decoded PCM and checks for a signal. It runs immediate startup, ranked startup and a forced deadline on the preferred source. Each round makes three searches against both catalogs. Use 1 to 10 rounds and respect the [Openverse API terms](https://docs.openverse.org/terms_of_service.html). See [live measurements](LIVE.md).
+
+For a separate **audible** check, this command plays up to half a second on the default output with a short fade and a peak capped at 1.5% of full scale. It leaves system volume and mute settings alone.
+
+```sh
+cargo run --locked --release --features device --example live -- device
+```
+
+To use the adapters in your own app, enable `features = ["online"]` on the path dependency below. Register `OnlineProvider::new(Catalog::Commons)?` and `OnlineProvider::new(Catalog::Openverse)?` from `glyph_framework::online`. Enable I/O and time on your Tokio runtime. Both adapters require HTTPS. Commons selects CC0 files with an official MP3 rendition. Openverse selects CC0 Ogg originals from Commons. They share a media host.
+
+The adapters search the first ten results per API, filter on the license metadata and remember the most recent 128 eligible IDs each. If an ID expires from that list, search again. The decoder reads incrementally through bounded queues. Dropping playback stops the HTTP task and closes the decoder queues. No media file is saved. Verify rights on the original record before using other media.
+
+## Offline examples and regression tests
+
+From the directory containing `Cargo.toml`, use a current stable Rust toolchain.
+
+```sh
+cargo test --locked --all-targets
+cargo run --locked --release --example demo
+cargo run --locked --release --example measure -- 50 > trials.csv
+```
+
+With the dependencies cached, add `--offline` immediately after `test` or `run`. The [demo](examples/demo.rs) prints each update, deliberately times out the preferred source, and reads the first PCM block from the backup. The [measurement report](MEASUREMENTS.md) explains the clocks, the simulated delays and the included [raw trials](measurements.csv).
+
+## Embed the library
+
+Pin the Git tag in your Cargo manifest. The SDK follows its own release cycle. Read the installed version from `glyph_framework::VERSION`.
+
+```toml
+[dependencies]
+glyph-framework = { git = "https://github.com/glyphmusic/framework", tag = "v0.1.0" }
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+```
+
+Implement [`Provider`](src/lib.rs) for each authorized catalog. Use the re-exported `#[glyph_framework::async_trait]` on both adapter traits. Search supplies provider-local IDs and metadata. Opening an ID returns an [`AudioStream`](src/playback.rs) owned by that adapter. The [example adapters](examples/common/mod.rs) show the complete contract.
+
+```rust
+use glyph_framework::{Framework, Playback, Provider, ProviderConfig};
+use std::time::Duration;
+
+async fn play_first(
+    provider: impl Provider + 'static,
+    backup: impl Provider + 'static,
+    query: &str,
+) -> Result<Option<Playback>, Box<dyn std::error::Error>> {
+    let mut sdk = Framework::default();
+    sdk.register(provider, ProviderConfig {
+        priority: 10,
+        search_timeout: Duration::from_secs(2),
+        start_timeout: Duration::from_secs(3),
+    })?;
+    sdk.register(backup, ProviderConfig { priority: 20, ..Default::default() })?;
+
+    let mut search = sdk.search(query);
+    while let Some(event) = search.next().await {
+        match event.changed {
+            Ok(rows) => for row in rows {
+                let hit = &search.hits()[row];
+                println!("row {row}  {} / {}", hit.artist, hit.title);
+            },
+            Err(error) => eprintln!("{} failed  {error}", event.provider),
+        }
+    }
+
+    match search.hits().first() {
+        Some(hit) => Ok(Some(sdk.start(hit).await?)),
+        None => Ok(None),
+    }
+}
+```
+
+This example displays rows immediately and waits for every provider before choosing a source for the first row. For early playback call `sdk.start_from_search(&mut search, row).await` inside the loop. It tries known sources immediately. On failure it consumes further events and tries newly discovered IDs on the same row. Other rows remain accessible via `search.hits()`. Use `sdk.start(hit)` for a fixed snapshot. Continue reading `playback.next_chunk().await?` until it returns `None`. The caller owns audio output.
+
+## Source selection and paging
+
+Use `sdk.search_page(query, 1)` for the second page. Each page has its own rows. Commons, Internet Archive and Openverse request ten items before license and format filtering. Incompetech and custom adapters without paging return empty batches after page zero.
+
+A provider can report `Capabilities::MetadataOnly`, `Preview` or `FullPlayback` (the default). All three contribute search results. Only full recordings participate in automatic startup, standby and recovery. Use `sdk.capabilities(&source.provider)` to label the choices in a picker. Calling `sdk.start_exact(source).await` opens that ID alone, including a preview when explicitly chosen. Metadata-only sources cannot be opened.
+
+Call `sdk.set_priority("commons-mp3", 1)` to change the order for future starts. Equal priorities retain the original registration order. A running playback session keeps its existing order.
+
+## Behavior and limits
+
+- **Search.** Use a Tokio runtime with timers enabled. Every provider runs as a separate task. Each produces one completion, including an empty batch, error or timeout. Update the indicated row indices in place. Indices stay valid for this search only. Dropping the search cancels unfinished tasks. Blank queries do no work.
+- **Matching.** Repeated provider and track ID pairs are ignored. Equal, well-formed ISRCs match first. Otherwise the primary artist and title must normalize to the same nonempty keys. Guest credits, common remaster suffixes and bracketed presentation labels are ignored. Live, remix, acoustic and speed variants stay distinct. Normalization uses Unicode decomposition and lowercase, removes combining marks and apostrophes, folds ß to ss and collapses punctuation and whitespace. Version words such as “live” remain significant. Conflicting ISRCs block a text match. Known durations must be within 3 seconds of the row's first known duration. Missing durations allow a text match. First-seen display text stays fixed. Missing metadata and similar names can still cause ambiguous matches.
+- **Playback.** Lower priority numbers win. Ties follow registration order. Each provider's IDs are tried in arrival order under one shared startup deadline. Errors, timeouts, premature EOF or malformed PCM cause fallback. `Playback.failed_attempts` and `StartError.attempts` retain the ordered failures. A successful start buffers the first complete PCM block and returns it exactly once.
+- **Limits.** Adapters must use cancellable async operations. A blocking call can prevent timers from running. Recovery requires matching sample rate and channel count. Frame alignment assumes the same recording and time origin. The SDK cannot correct edits, different lead-in silence or codec padding. Audio device checks measure the output callback. They cannot measure the time when sound reaches a listener.
+
+## Reference
+
+The SDK follows the provider capabilities, paged search, recording matching and source selection in [Glyph Apps v0.19.3](https://github.com/glyphmusic/apps/tree/b00296cbfdf51eb91ef00adc7fe48052bbc6247b/crates/glyph-core/src). It has its own PCM API and four optional catalogs. App accounts, persistent mappings, library sync and the app's complete provider collection are outside this crate. Releases are distributed on GitHub. Cargo registry publication is disabled.
