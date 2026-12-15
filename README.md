@@ -8,7 +8,7 @@ The core has no HTTP or audio device dependency. The optional `online` feature a
 
 ## Glyph audio engine
 
-The optional `engine` feature uses the same [glyph-audio and glyph-protocol revision as Glyph Apps v0.19.3](https://github.com/glyphmusic/apps/tree/b00296cbfdf51eb91ef00adc7fe48052bbc6247b/crates/glyph-audio). For an unreleased checkout use `glyph-framework = { path = "../glyph-framework", features = ["engine"] }`. Version 0.1.0 predates this feature. Linux builds need ALSA development headers and pkg-config. Windows embeds need WebView2.
+The optional `engine` feature uses the same [glyph-audio and glyph-protocol revision as Glyph Apps v0.19.3](https://github.com/glyphmusic/apps/tree/b00296cbfdf51eb91ef00adc7fe48052bbc6247b/crates/glyph-audio). Add `features = ["engine"]` to the [Cargo dependency](#embed-the-library) to enable it. Linux builds need ALSA development headers and pkg-config. Windows embeds need WebView2.
 
 The [engine example](examples/engine.rs) registers a cached recording, looks it up and either measures its spectrum without a device or plays it through the Glyph player.
 
@@ -103,7 +103,7 @@ Pin the Git tag in your Cargo manifest. The SDK follows its own release cycle. R
 
 ```toml
 [dependencies]
-glyph-framework = { git = "https://github.com/glyphmusic/framework", tag = "v0.1.0" }
+glyph-framework = { git = "https://github.com/glyphmusic/framework", tag = "v0.2.0" }
 tokio = { version = "1", features = ["rt", "macros", "time"] }
 ```
 

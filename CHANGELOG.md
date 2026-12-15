@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-15)
 
 * Add the optional Glyph Apps audio engine, native playback controls, decoding and a searchable catalog for resolved tracks.
 * Apply Glyph's equalizer and 32-band spectrum analyzer to PCM playback across source switches.
+* Decode streams and previews to 48 kHz stereo PCM with the Glyph decoder. Existing online adapters retain their own decoders.
+
+Enable `features = ["engine"]` on the [v0.2.0 dependency](https://github.com/glyphmusic/framework/blob/v0.2.0/README.md#embed-the-library). See the [audio engine guide](https://github.com/glyphmusic/framework/blob/v0.2.0/README.md#glyph-audio-engine) for playback and platform requirements.
 
 ## 0.1.0 (2026-12-15)
 
