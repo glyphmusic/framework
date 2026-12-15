@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+* Add a background `Player` with local file playback, playlist controls, automatic queue advancement, repeat, seek, volume and UI snapshots including spectrum and errors.
+* Enable `app` for a player with four built-in online catalogs. Keep showing incremental results during playback and use late matching sources for automatic recovery.
+* Run the [player example](examples/player.rs) without an application-owned async runtime or audio callback.
+
 ## 0.2.0 (2026-12-15)
 
 * Add the optional Glyph Apps audio engine, native playback controls, decoding and a searchable catalog for resolved tracks.

@@ -71,9 +71,33 @@ struct Candidate {
 
 struct Following {
     sdk: Framework,
-    search: Search,
+    search: Box<dyn Results>,
     row: usize,
     known: usize,
+}
+
+/// Playback can own a search or follow snapshots while a UI keeps searching.
+/// Rows stay in place and new sources are always appended.
+#[async_trait]
+pub(crate) trait Results: Send {
+    fn hits(&self) -> &[Hit];
+    fn poll_ready(&mut self) -> bool;
+    async fn advance(&mut self) -> bool;
+}
+
+#[async_trait]
+impl Results for Search {
+    fn hits(&self) -> &[Hit] {
+        self.hits()
+    }
+
+    fn poll_ready(&mut self) -> bool {
+        self.poll_ready()
+    }
+
+    async fn advance(&mut self) -> bool {
+        self.next().await.is_some()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -333,7 +357,7 @@ impl Playback {
                 let Some(following) = self.following.as_mut() else {
                     break;
                 };
-                following.search.next().await;
+                following.search.advance().await;
                 self.collect_ready();
                 continue;
             };
@@ -414,14 +438,22 @@ impl Framework {
     /// recovery. Only later sources matching this row can become backups.
     pub async fn start_following(
         &self,
-        mut search: Search,
+        search: Search,
         row: usize,
     ) -> Result<Playback, StartError> {
-        let mut play = self.start_from_search(&mut search, row).await?;
+        self.follow(search, row).await
+    }
+
+    pub(crate) async fn follow(
+        &self,
+        mut search: impl Results + 'static,
+        row: usize,
+    ) -> Result<Playback, StartError> {
+        let mut play = self.start_from_results(&mut search, row).await?;
         let known = search.hits()[row].sources.len();
         play.following = Some(Box::new(Following {
             sdk: self.clone(),
-            search,
+            search: Box::new(search),
             row,
             known,
         }));
@@ -463,6 +495,14 @@ impl Framework {
         search: &mut Search,
         row: usize,
     ) -> Result<Playback, StartError> {
+        self.start_from_results(search, row).await
+    }
+
+    async fn start_from_results(
+        &self,
+        search: &mut impl Results,
+        row: usize,
+    ) -> Result<Playback, StartError> {
         let started = Instant::now();
         let mut attempts = Vec::new();
         let mut tried = 0;
@@ -481,7 +521,7 @@ impl Framework {
                     Err(failure) => attempts = failure.attempts,
                 }
             }
-            if search.next().await.is_none() {
+            if !search.advance().await {
                 return Err(StartError { attempts });
             }
         }

@@ -1136,6 +1136,7 @@ dependencies = [
  "glyph-protocol",
  "httpdate",
  "reqwest",
+ "rodio",
  "serde_json",
  "symphonia",
  "thiserror 2.0.21",

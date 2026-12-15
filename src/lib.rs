@@ -1,4 +1,5 @@
-//! Concurrent music search and ranked playback for caller-supplied providers.
+//! Concurrent music search and ranked playback. With the `engine` feature,
+//! use `Player` for background playback, queue controls and UI snapshots.
 //!
 //! Register adapters with [`Framework::register`], iterate [`Search::next`] on
 //! a Tokio runtime with time enabled, then pass a [`Hit`] to [`Framework::start`].
@@ -9,12 +10,16 @@ pub mod engine;
 #[cfg(feature = "online")]
 pub mod online;
 mod playback;
+#[cfg(feature = "engine")]
+mod player;
 mod search;
 
 use std::{sync::Arc, time::Duration};
 
 pub use async_trait::async_trait;
 pub use playback::{AttemptFailure, AudioStream, PcmChunk, Playback, SourceSwitch, StartError};
+#[cfg(feature = "engine")]
+pub use player::{Player, PlayerError, PlayerState, QueueItem, Repeat, SearchState, Status};
 pub use search::{Search, SearchEvent};
 use thiserror::Error;
 

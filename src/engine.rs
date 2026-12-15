@@ -4,7 +4,7 @@
 use crate::{async_trait, AudioStream, Capabilities, Framework, PcmChunk, ProviderError, Source};
 pub use glyph_audio::*;
 pub use glyph_protocol::{PlaybackSource, ProviderId, Track};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, path::PathBuf, time::Duration};
 use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 
 /// The original Glyph metadata and playable resource for one SDK source.
@@ -44,22 +44,9 @@ impl EngineTrack {
             PlaybackSource::Preview { url, .. } => (url, None),
             PlaybackSource::Embed { .. } => return Err(ProviderError::Unavailable),
         };
-        let (tx, rx) = mpsc::channel(3);
-        let worker = tokio::task::spawn_blocking(move || {
-            let mut decoder = pcm::Pcm::open(&url, mime.as_deref(), RATE)
-                .map_err(|_| ProviderError::Unavailable)?;
-            while !tx.is_closed() {
-                let mut samples = Vec::with_capacity(4096);
-                if decoder.read(&mut samples, 2048) == 0 || tx.blocking_send(samples).is_err() {
-                    break;
-                }
-            }
-            Ok(())
-        });
-        Ok(Box::new(Decoded {
-            rx,
-            worker: Some(worker),
-        }))
+        Ok(Box::new(Decoded::spawn(move || {
+            pcm::Pcm::open(&url, mime.as_deref(), RATE).map_err(|_| ProviderError::Unavailable)
+        })))
     }
 }
 
@@ -157,9 +144,72 @@ impl Framework {
 }
 
 const RATE: u32 = 48_000;
-struct Decoded {
+pub(crate) struct Decoded {
     rx: mpsc::Receiver<Vec<i16>>,
     worker: Option<JoinHandle<Result<(), ProviderError>>>,
+}
+
+impl Decoded {
+    fn spawn(open: impl FnOnce() -> Result<pcm::Pcm, ProviderError> + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::channel(3);
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut decoder = open()?;
+            while !tx.is_closed() {
+                let mut samples = Vec::with_capacity(4096);
+                if decoder.read(&mut samples, 2048) == 0 || tx.blocking_send(samples).is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        Self {
+            rx,
+            worker: Some(worker),
+        }
+    }
+
+    /// Only explicit file commands reach this path. Resolve to an absolute
+    /// path before the decoder, which also accepts HTTP URLs.
+    pub(crate) async fn file(
+        path: PathBuf,
+        position: Duration,
+    ) -> Result<(Self, Option<Duration>), ProviderError> {
+        let (decoder, duration) = tokio::task::spawn_blocking(move || {
+            let path = path
+                .canonicalize()
+                .map_err(|e| ProviderError::Other(e.to_string()))?;
+            if !path.is_file() {
+                return Err(ProviderError::Unavailable);
+            }
+            let mut decoder =
+                pcm::Pcm::open(path.to_str().ok_or(ProviderError::Unavailable)?, None, RATE)
+                    .map_err(|_| ProviderError::InvalidAudio)?;
+            let duration = decoder
+                .duration()
+                .and_then(|d| Duration::try_from_secs_f64(d).ok());
+            if !position.is_zero() {
+                let landed = decoder
+                    .seek(position.as_secs_f64())
+                    .map_err(ProviderError::Other)?;
+                // Container seeks may land on an earlier packet boundary.
+                let mut left =
+                    ((position.as_secs_f64() - landed) * f64::from(RATE)).round() as usize;
+                let mut scratch = Vec::new();
+                while left > 0 {
+                    scratch.clear();
+                    let n = decoder.read(&mut scratch, left.min(2048));
+                    if n == 0 {
+                        break;
+                    }
+                    left -= n;
+                }
+            }
+            Ok((decoder, duration))
+        })
+        .await
+        .map_err(|_| ProviderError::TaskFailed)??;
+        Ok((Self::spawn(move || Ok(decoder)), duration))
+    }
 }
 
 #[async_trait]

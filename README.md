@@ -2,9 +2,86 @@
 
 [![CI](https://github.com/glyphmusic/framework/actions/workflows/ci.yml/badge.svg)](https://github.com/glyphmusic/framework/actions/workflows/ci.yml) [Release notes](CHANGELOG.md)
 
-A small Rust SDK for searching several music catalogs at once and starting playback from a ranked list of sources. A client can start with the first result or wait for more sources to appear on the same row.
+A Rust music SDK with a background player for apps. Bind your UI to one snapshot and send commands from button handlers. Glyph handles the runtime, search, decoding, buffering, audio output, source recovery and queue transitions.
 
-The core has no HTTP or audio device dependency. The optional `online` feature adds four adapters, HTTPS streaming and decoding to interleaved signed 16-bit PCM. The `device` feature enables short output diagnostics in the live examples.
+## Build a player
+
+For an app next to this checkout, add one dependency. These APIs are on the current branch and are not in the v0.2.0 tag.
+
+```toml
+[dependencies]
+glyph-framework = { path = "../glyph-framework", features = ["app"] }
+```
+
+Keep a `Player` in your app state. The handle can be cloned for other windows. A local player needs only the `engine` feature.
+
+```rust
+use glyph_framework::{Player, PlayerError};
+
+fn open_file() -> Result<Player, PlayerError> {
+    let player = Player::new()?;
+    player.set_volume(0.25);
+    player.play_file("recording.wav");
+    Ok(player)
+}
+```
+
+For search and streaming, create the player with `Player::online()?` instead. It registers all four [built-in catalogs](#independent-sources-and-automatic-recovery). A search sends the query to those providers. To choose a subset or supply your own providers, call `sdk.player()?` on a configured `Framework`.
+
+```rust
+use glyph_framework::{Hit, Player};
+
+fn on_search(player: &Player, query: &str) {
+    player.search(query);
+}
+
+fn on_track_clicked(player: &Player, hit: &Hit) {
+    player.play(hit);
+}
+
+fn render(player: &Player) {
+    let state = player.state();
+    for hit in &state.search.hits {
+        println!("{} / {}", hit.artist, hit.title);
+    }
+    if let Some(track) = state.current() {
+        println!("{} {:?} {:?}", track.title(), state.status, state.position);
+    }
+    if let Some(error) = &state.error {
+        eprintln!("{error}");
+    }
+}
+```
+
+Read `state()` on each render or use `subscribe()` for a Tokio watch receiver. Commands return immediately. The next snapshot reflects the change. Search results arrive incrementally, with `search.pending` and per-provider `search.errors`. A new search cancels the last query. Playing an early hit keeps listening for matching backups from that search until it finishes or is replaced. The UI can keep displaying results while music plays.
+
+| UI action | Player call |
+| --- | --- |
+| Play or pause | `player.toggle()`, `player.pause()`, `player.resume()` |
+| Start a playlist | `player.play_queue(&state.search.hits)` |
+| Append a song or file | `player.enqueue(hit)`, `player.enqueue(QueueItem::File(path))` |
+| Navigate | `player.previous()`, `player.next()`, `player.play_at(index)` |
+| Scrub | `player.seek(Duration::from_secs(30))` |
+| Repeat | `player.set_repeat(Repeat::One)`, `Repeat::All` or `Repeat::Off` |
+| Stop and clear the queue | `player.stop()` |
+
+Use `state.queue`, `index`, `duration`, `volume`, `source` and the 32 values in `spectrum` for the player view. Position follows frames consumed by the mixer. Hardware latency is additional. Files use the filename as the title and seek through the Glyph decoder. Provider streams reopen and decode up to the requested position, which can take time and bandwidth. A failed track remains selected with `Status::Failed` and `state.error`. Call `resume()` to retry or `next()` to skip. Dropping the last handle stops playback.
+
+The [player example](examples/player.rs) plays local files in order without an app runtime.
+
+```sh
+cargo run --locked --features engine --example player -- first.wav second.mp3
+```
+
+| Cargo features | What you get |
+| --- | --- |
+| Default | Search, ranking and PCM recovery with your own providers, no HTTP or device dependency |
+| `engine` | `Player`, local playback, custom catalogs, Glyph decoding, EQ, spectrum and the native controller |
+| `online` | Four catalog adapters, HTTPS streaming and PCM decoding |
+| `app` | `engine` and `online` together, including `Player::online()` |
+| `device` | `online` and short audio diagnostics for the live examples |
+
+The managed player sends PCM through Glyph's equalizer and analyzer to the default output. Use the native controller below for visible embeds, gapless preloading, crossfade, output selection and native effects. The [platform requirements](#glyph-audio-engine) apply to both players. Supply authorized local files and observe each catalog's credit and license requirements.
 
 ## Glyph audio engine
 
@@ -19,7 +96,7 @@ cargo run --locked --features engine --example engine -- recording.wav play
 
 Register an `engine::Catalog` of trusted `EngineTrack` values or implement `Provider::engine_track` to resolve IDs on demand. Only supply authorized paths and URLs. Keep opaque IDs separate from paths. Use a separate provider for previews.
 
-* **Native playback.** Create one `engine::PlayerController`, then call `sdk.engine_track(source).await?.load(&player)`. Call `preload(&player)` on the next item for gapless playback. The controller handles play, pause, seek, output devices, crossfade, volume, EQ, effects and spectrum. Watch `player.events()` for playback errors and track changes. The controller owns its queue and does not use the SDK's PCM recovery loop.
+* **Native playback.** Create one `engine::PlayerController`, then call `sdk.engine_track(source).await?.load(&player)`. Call `preload(&player)` on the next item for gapless playback. The controller handles play, pause, seek, output devices, crossfade, volume, EQ, effects and spectrum. Watch `player.events()` for playback errors and track changes. Your app advances this queue. The controller does not use the SDK's PCM recovery loop.
 * **PCM with automatic recovery.** The default provider implementation uses Glyph's decoder for streams and previews, producing 48 kHz stereo. Embeds require the visible native player. The decoder runs on a blocking worker with a bounded queue. Dropping playback closes the queue. An in-flight blocking read can finish after cancellation.
 * **Existing adapters.** The four online catalogs retain their own HTTP validation and decoding. They support PCM processing but do not expose native URLs. Call `playback.enable_processing()` on any PCM session to apply the shared Glyph EQ and read 32 bands from `playback.spectrum()` after each chunk. Configure process-wide EQ with `engine::eq::set(true, gains_db)`. Leave processing off for unmodified samples.
 
@@ -99,7 +176,7 @@ With the dependencies cached, add `--offline` immediately after `test` or `run`.
 
 ## Embed the library
 
-Pin the Git tag in your Cargo manifest. The SDK follows its own release cycle. Read the installed version from `glyph_framework::VERSION`.
+For the lower-level API from the last release, pin the Git tag in your Cargo manifest. For the new player, use the [current checkout](#build-a-player). Read the installed version from `glyph_framework::VERSION`.
 
 ```toml
 [dependencies]
