@@ -1,12 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-15)
 
-* Crossfade consecutive files and PCM streams with automatic preloading, synchronized volume ramps and a shared pause control.
-* Play official YouTube and SoundCloud widgets from the same queue, including ranked provider hits. Host the widget in an app window or use the visible standalone player.
-* Add a background `Player` with local file playback, playlist controls, automatic queue advancement, repeat, seek, volume and UI snapshots including spectrum and errors.
-* Enable `app` for a player with four built-in online catalogs. Keep showing incremental results during playback and use late matching sources for automatic recovery.
-* Run the [player example](examples/player.rs) without an application-owned async runtime or audio callback.
+* Build a music app with one background `Player`. Play local files, manage a queue and control repeat, seek and volume without setting up an async runtime or audio callback.
+* Bind the UI to snapshots of the current track, playback position, spectrum, search results and errors.
+* Enable `app` to search four built-in catalogs. Start playback from an early result and use matching sources that arrive later for automatic recovery.
+* Crossfade consecutive files and PCM streams with automatic preloading and up to 20 seconds of overlap.
+* Play official YouTube and SoundCloud widgets in the same queue. Host them in your app or use the visible standalone player. Transitions involving widgets run without overlap.
+
+See the [v0.3.0 setup guide](https://github.com/glyphmusic/framework/blob/v0.3.0/README.md#build-a-player) and [player example](https://github.com/glyphmusic/framework/blob/v0.3.0/examples/player.rs).
 
 ## 0.2.0 (2026-12-15)
 

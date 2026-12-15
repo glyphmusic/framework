@@ -6,11 +6,11 @@ A Rust music SDK with a background player for apps. Bind your UI to one snapshot
 
 ## Build a player
 
-For an app next to this checkout, add one dependency. These APIs are on the current branch and are not in the v0.2.0 tag.
+Add Glyph Framework v0.3.0 to your app's Cargo manifest. The `app` feature includes the player and all four online catalogs.
 
 ```toml
 [dependencies]
-glyph-framework = { path = "../glyph-framework", features = ["app"] }
+glyph-framework = { git = "https://github.com/glyphmusic/framework", tag = "v0.3.0", features = ["app"] }
 ```
 
 Keep a `Player` in your app state. The handle can be cloned for other windows. A local player needs only the `engine` feature.
@@ -188,7 +188,7 @@ For a separate **audible** check, this command plays up to half a second on the 
 cargo run --locked --release --features device --example live -- device
 ```
 
-To use the adapters in your own app, enable `features = ["online"]` on the path dependency below. Register `OnlineProvider::new(Catalog::Commons)?` and `OnlineProvider::new(Catalog::Openverse)?` from `glyph_framework::online`. Enable I/O and time on your Tokio runtime. Both adapters require HTTPS. Commons selects CC0 files with an official MP3 rendition. Openverse selects CC0 Ogg originals from Commons. They share a media host.
+To use the adapters in your own app, enable `features = ["online"]` on the [Cargo dependency](#embed-the-library). Register `OnlineProvider::new(Catalog::Commons)?` and `OnlineProvider::new(Catalog::Openverse)?` from `glyph_framework::online`. Enable I/O and time on your Tokio runtime. Both adapters require HTTPS. Commons selects CC0 files with an official MP3 rendition. Openverse selects CC0 Ogg originals from Commons. They share a media host.
 
 The adapters search the first ten results per API, filter on the license metadata and remember the most recent 128 eligible IDs each. If an ID expires from that list, search again. The decoder reads incrementally through bounded queues. Dropping playback stops the HTTP task and closes the decoder queues. No media file is saved. Verify rights on the original record before using other media.
 
@@ -206,11 +206,11 @@ With the dependencies cached, add `--offline` immediately after `test` or `run`.
 
 ## Embed the library
 
-For the lower-level API from the last release, pin the Git tag in your Cargo manifest. For the new player, use the [current checkout](#build-a-player). Read the installed version from `glyph_framework::VERSION`.
+For the lower-level search and PCM API, pin the Git tag in your Cargo manifest. For managed playback, see [Build a player](#build-a-player). Read the installed version from `glyph_framework::VERSION`.
 
 ```toml
 [dependencies]
-glyph-framework = { git = "https://github.com/glyphmusic/framework", tag = "v0.2.0" }
+glyph-framework = { git = "https://github.com/glyphmusic/framework", tag = "v0.3.0" }
 tokio = { version = "1", features = ["rt", "macros", "time"] }
 ```
 
