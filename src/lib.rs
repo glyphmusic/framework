@@ -7,6 +7,7 @@
 
 #[cfg(feature = "engine")]
 pub mod engine;
+mod lyrics;
 #[cfg(feature = "online")]
 pub mod online;
 mod playback;
@@ -17,9 +18,13 @@ mod search;
 use std::{sync::Arc, time::Duration};
 
 pub use async_trait::async_trait;
+pub use lyrics::{LyricLine, Lyrics, LyricsProvider};
 pub use playback::{AttemptFailure, AudioStream, PcmChunk, Playback, SourceSwitch, StartError};
 #[cfg(feature = "engine")]
-pub use player::{Embed, Player, PlayerError, PlayerState, QueueItem, Repeat, SearchState, Status};
+pub use player::{
+    Embed, LyricsState, Player, PlayerBuilder, PlayerError, PlayerState, Preload, QueueItem,
+    Repeat, SearchState, Status,
+};
 pub use search::{Search, SearchEvent};
 use thiserror::Error;
 
@@ -35,11 +40,13 @@ pub enum Capabilities {
 }
 
 /// One provider's metadata. IDs are opaque and local to that provider.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Track {
     pub id: String,
     pub title: String,
     pub artist: String,
+    pub album: Option<String>,
+    pub cover_url: Option<String>,
     pub duration_ms: Option<u64>,
     pub isrc: Option<String>,
 }
@@ -51,13 +58,27 @@ pub struct Source {
 }
 
 /// One recording in a search. First-seen display text stays stable.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Hit {
     pub title: String,
     pub artist: String,
+    pub album: Option<String>,
+    pub cover_url: Option<String>,
     pub duration_ms: Option<u64>,
     pub isrc: Option<String>,
     pub sources: Vec<Source>,
+}
+
+impl Hit {
+    /// A song known only by name, such as from a playlist or library. Fallback
+    /// providers find its audio on playback.
+    pub fn song(artist: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            artist: artist.into(),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -109,6 +130,11 @@ pub trait Provider: Send + Sync {
     #[cfg(feature = "engine")]
     fn embed(&self, _track_id: &str) -> Option<Embed> {
         None
+    }
+
+    /// Lyrics for one of this provider's songs. None if it has no text.
+    async fn lyrics(&self, _track_id: &str) -> Result<Option<Lyrics>, ProviderError> {
+        Ok(None)
     }
 
     /// A stream opened from this ID failed. Drop cached links so that the next
@@ -167,6 +193,7 @@ struct Entry {
 #[derive(Default, Clone)]
 pub struct Framework {
     entries: Vec<Entry>,
+    lyrics: Vec<Arc<dyn LyricsProvider>>,
 }
 
 impl Framework {

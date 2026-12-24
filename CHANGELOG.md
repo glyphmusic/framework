@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+* Set up a player in one chain with `Player::builder()`, including catalogs, YouTube, lyrics, preloading, crossfade and volume.
+* Show lyrics with `player.set_lyrics(true)`. Synced lines come from LRCLIB or a `.lrc` file, plain text from YouTube Music. `state.lyric_line()` is the line sung right now.
+* Choose when the next track is loaded with `player.set_preload`, and open any song in advance with `player.prepare`.
+* Edit the queue with `play_next`, `move_item`, `remove` and `shuffle` while music plays.
+* Read `cover_url` and `album` on tracks and hits. Play a song known only by name with `Hit::song`.
+* **Changed for custom providers.** `Track` and `Hit` have two new fields. Add `..Default::default()` where you build them.
 * Fetch songs that no catalog has from YouTube with the optional `youtube` feature and `Player::online_with_youtube()`. The official widget steps in if direct audio is unavailable.
 * Register any provider as a fallback with `Framework::register_fallback`. It is asked only for missing songs and after every known source of a recording failed.
 * Jump within catalog songs through HTTP ranges instead of decoding everything before the position again. Custom streams can implement `AudioStream::seek_to`.

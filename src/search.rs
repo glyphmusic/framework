@@ -222,14 +222,15 @@ impl Search {
                 title: track.title,
                 artist: track.artist,
                 duration_ms: duration,
-                isrc: None,
-                sources: Vec::new(),
+                ..Hit::default()
             });
             row
         });
         let hit = &mut self.hits[row];
         hit.sources.push(source);
         hit.duration_ms = hit.duration_ms.or(duration);
+        hit.album = hit.album.take().or(track.album);
+        hit.cover_url = hit.cover_url.take().or(track.cover_url);
         if let Some(code) = isrc {
             self.by_isrc.insert(code.clone(), row);
             hit.isrc = Some(code);
@@ -238,7 +239,7 @@ impl Search {
     }
 }
 
-fn artist_key(raw: &str) -> String {
+pub(crate) fn artist_key(raw: &str) -> String {
     let lower = raw.trim().to_lowercase();
     let mut primary = lower.strip_suffix(" - topic").unwrap_or(&lower);
     for marker in [
@@ -267,7 +268,7 @@ fn artist_key(raw: &str) -> String {
     key.strip_prefix("the ").unwrap_or(&key).to_owned()
 }
 
-fn title_key(raw: &str) -> String {
+pub(crate) fn title_key(raw: &str) -> String {
     // Drop presentation labels, but keep recording variants even after a guest credit.
     let mut base = String::new();
     let mut variants = Vec::new();

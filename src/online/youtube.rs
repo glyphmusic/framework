@@ -1,7 +1,7 @@
 //! Songs from YouTube, found through YouTube Music's own search and resolved
 //! by r-dlp. No account, API key, external program or media file on disk.
 use super::{json_response, stream, transport, Backoff};
-use crate::{async_trait, AudioStream, Provider, ProviderError, Track};
+use crate::{async_trait, AudioStream, Lyrics, Provider, ProviderError, Track};
 use r_dlp::Resolver;
 use reqwest::{
     header::{CONTENT_TYPE, ORIGIN},
@@ -17,8 +17,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const MUSIC_SEARCH: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
-const VIDEO_SEARCH: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
+const MUSIC: &str = "https://music.youtube.com";
+const WEB: &str = "https://www.youtube.com";
 /// YouTube's own filters for songs and for videos.
 const SONGS_ONLY: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA==";
 const VIDEOS_ONLY: &str = "EgIQAQ==";
@@ -30,7 +30,7 @@ const WINDOW: u64 = 1024 * 1024;
 /// YouTube serves some anonymous sessions only the first megabyte of a song.
 const BEHIND_LIMIT: u64 = 1_100_000;
 
-static SEARCH_LIMIT: Backoff = Backoff(Mutex::new(None));
+static API_LIMIT: Backoff = Backoff(Mutex::new(None));
 static MEDIA_LIMIT: Backoff = Backoff(Mutex::new(None));
 
 #[derive(Clone)]
@@ -99,47 +99,39 @@ impl YouTube {
         })
     }
 
-    async fn find(&self, query: &str, songs: bool) -> Result<Vec<Track>, ProviderError> {
-        let (url, origin, name, number, version, filter) = if songs {
-            (
-                MUSIC_SEARCH,
-                "https://music.youtube.com",
-                "WEB_REMIX",
-                "67",
-                "1.20260930.01.00",
-                SONGS_ONLY,
-            )
+    /// One request to YouTube's own web API, as YouTube Music or YouTube.
+    async fn call(&self, method: &str, music: bool, input: Value) -> Result<Value, ProviderError> {
+        let (origin, name, number, version) = if music {
+            (MUSIC, "WEB_REMIX", "67", "1.20260930.01.00")
         } else {
-            (
-                VIDEO_SEARCH,
-                "https://www.youtube.com",
-                "WEB",
-                "1",
-                "2.20260930.01.00",
-                VIDEOS_ONLY,
-            )
+            (WEB, "WEB", "1", "2.20260930.01.00")
         };
-        let body = json!({
+        let mut body = json!({
             "context": {"client": {"clientName": name, "clientVersion": version, "hl": "en", "gl": "US"}},
-            "query": query,
-            "params": filter,
         });
+        if let (Value::Object(body), Value::Object(input)) = (&mut body, input) {
+            body.extend(input);
+        }
         let request = self
             .client
-            .post(url)
+            .post(format!("{origin}/youtubei/v1/{method}?prettyPrint=false"))
             .header(CONTENT_TYPE, "application/json")
             .header(ORIGIN, origin)
             .header("x-youtube-client-name", number)
             .header("x-youtube-client-version", version)
             .body(body.to_string());
-        let doc = json_response(SEARCH_LIMIT.send(request).await?).await?;
+        let doc = json_response(API_LIMIT.send(request).await?).await?;
         // An answer without this field is a block page or a changed API.
         if doc.get("contents").is_none() {
-            return Err(ProviderError::Other(
-                "YouTube: unexpected search answer".into(),
-            ));
+            return Err(ProviderError::Other("YouTube: unexpected answer".into()));
         }
-        Ok(parse(&doc, songs))
+        Ok(doc)
+    }
+
+    async fn find(&self, query: &str, songs: bool) -> Result<Vec<Track>, ProviderError> {
+        let filter = if songs { SONGS_ONLY } else { VIDEOS_ONLY };
+        let input = json!({"query": query, "params": filter});
+        Ok(parse(&self.call("search", songs, input).await?, songs))
     }
 
     async fn link(&self, id: &str) -> Result<Link, ProviderError> {
@@ -229,6 +221,34 @@ impl Provider for YouTube {
         }
     }
 
+    /// Plain text only. YouTube Music credits its own supplier.
+    async fn lyrics(&self, track_id: &str) -> Result<Option<Lyrics>, ProviderError> {
+        let Ok(id) = r_dlp::video_id(track_id) else {
+            return Ok(None);
+        };
+        let song = self.call("next", true, json!({"videoId": id})).await?;
+        let mut links = Vec::new();
+        renderers(&song, "browseEndpoint", &mut links);
+        let Some(page) = links
+            .iter()
+            .filter_map(|link| link["browseId"].as_str())
+            .find(|id| id.starts_with("MPLY"))
+        else {
+            return Ok(None);
+        };
+        let doc = self.call("browse", true, json!({"browseId": page})).await?;
+        let mut shelves = Vec::new();
+        renderers(&doc, "musicDescriptionShelfRenderer", &mut shelves);
+        Ok(shelves.first().and_then(|shelf| {
+            Some(Lyrics {
+                provider: "youtube".into(),
+                credit: text(&shelf["footer"]),
+                plain: Some(text(&shelf["description"])?.replace("\r\n", "\n")),
+                ..Lyrics::default()
+            })
+        }))
+    }
+
     fn stream_failed(&self, track_id: &str) {
         self.links.lock().unwrap().retain(|l| l.id != track_id);
     }
@@ -297,13 +317,28 @@ fn song(row: &Value) -> Option<Track> {
         text(&row["flexColumns"][i]["musicResponsiveListItemFlexColumnRenderer"]["text"])
     };
     let details = column(1)?;
-    let mut parts = details.split(" • ");
+    let parts: Vec<_> = details.split(" • ").collect();
     Some(Track {
         id: row["playlistItemData"]["videoId"].as_str()?.into(),
         title: column(0)?,
-        artist: parts.next()?.trim().into(),
-        duration_ms: parts.last().and_then(length),
+        artist: parts.first()?.trim().into(),
+        album: (parts.len() == 3).then(|| parts[1].trim().into()),
+        cover_url: cover(row),
+        duration_ms: parts.last().and_then(|part| length(part)),
         isrc: None,
+    })
+}
+
+/// Rows carry thumbnails. The same address serves a size fit for a player.
+fn cover(row: &Value) -> Option<String> {
+    let sizes = &row["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]["thumbnails"];
+    let url = sizes.as_array()?.last()?["url"].as_str()?;
+    if !url.starts_with("https://") {
+        return None;
+    }
+    Some(match url.rsplit_once("=w") {
+        Some((image, _)) => format!("{image}=w544-h544-l90-rj"),
+        None => url.into(),
     })
 }
 
@@ -317,12 +352,14 @@ fn video(row: &Value) -> Option<Track> {
         (None, Some((artist, title))) if !artist.trim().is_empty() => (artist, title),
         _ => (channel.strip_suffix("VEVO").unwrap_or(&channel), title),
     };
+    let id = row["videoId"].as_str()?;
     Some(Track {
-        id: row["videoId"].as_str()?.into(),
+        id: id.into(),
         title: title.trim().into(),
         artist: artist.trim().into(),
+        cover_url: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
         duration_ms: Some(length(&text(&row["lengthText"])?)?),
-        isrc: None,
+        ..Track::default()
     })
 }
 
@@ -381,6 +418,7 @@ mod tests {
         let songs = parse(&doc, true);
         assert_eq!(songs.len(), 1);
         assert_eq!(songs[0].artist, "One & Two");
+        assert_eq!(songs[0].album.as_deref(), Some("Album"));
         assert_eq!(songs[0].duration_ms, Some(214_000));
 
         let video = |id: &str, title: &str, channel: &str, length: Value| {

@@ -48,6 +48,10 @@ name = "player"
 required-features = ["engine"]
 
 [[example]]
+name = "lyrics"
+required-features = ["online"]
+
+[[example]]
 name = "live"
 required-features = ["online"]
 

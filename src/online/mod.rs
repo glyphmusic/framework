@@ -1,11 +1,13 @@
 //! Opt-in, anonymous catalogs. See each adapter for licensing and attribution.
 //! Only the URLs of recently returned, license-filtered results can be opened.
 mod independent;
+mod lrclib;
 mod stream;
 #[cfg(feature = "youtube")]
 mod youtube;
 
 use crate::{async_trait, AudioStream, Provider, ProviderError, Track};
+pub use lrclib::LrcLib;
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
 use serde_json::Value;
 use std::{
@@ -309,7 +311,7 @@ fn openverse(row: &Value) -> Option<(Track, Url)> {
             title: row["title"].as_str()?.into(),
             artist: row["creator"].as_str()?.into(),
             duration_ms: row["duration"].as_u64(),
-            isrc: None,
+            ..Track::default()
         },
         url,
     ))
@@ -356,7 +358,7 @@ fn commons(page: &Value) -> Option<(Track, Url)> {
             duration_ms: file["duration"]
                 .as_f64()
                 .map(|s| (s * 1000.0).round() as u64),
-            isrc: None,
+            ..Track::default()
         },
         url,
     ))

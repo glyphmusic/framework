@@ -222,6 +222,11 @@ impl Session {
         }
     }
 
+    /// False once opening has failed, so that a retry opens the track again.
+    pub(super) fn is_usable(&self) -> bool {
+        !self.job.is_finished() || self.ready_for_overlap()
+    }
+
     pub(super) fn ready_for_overlap(&self) -> bool {
         self.pending.as_ref().is_some_and(|(rx, _)| !rx.is_empty())
     }

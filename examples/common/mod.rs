@@ -69,7 +69,7 @@ impl Provider for Mock {
             title: self.title.into(),
             artist: self.artist.into(),
             duration_ms: Some(1_000),
-            isrc: None,
+            ..Default::default()
         }])
     }
 

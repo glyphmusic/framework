@@ -53,7 +53,23 @@ fn render(player: &Player) {
 }
 ```
 
-To also fetch songs that no catalog has, enable the `youtube` feature and create the player with `Player::online_with_youtube()?`. See [Songs from YouTube](#songs-from-youtube).
+Use the builder to switch on more in one place. `youtube()` needs the [`youtube` feature](#songs-from-youtube).
+
+```rust
+use glyph_framework::{Player, PlayerError, Preload};
+use std::time::Duration;
+
+fn open_player() -> Result<Player, PlayerError> {
+    Player::builder()
+        .online()                       // four catalogs and LRCLIB lyrics
+        .youtube()                      // songs that no catalog has
+        .lyrics()                       // load lyrics for every track
+        .preload(Preload::Immediately)  // instant skipping
+        .crossfade(Duration::from_secs(4))
+        .volume(0.5)
+        .build()
+}
+```
 
 Read `state()` on each render or use `subscribe()` for a Tokio watch receiver. Commands return immediately. The next snapshot reflects the change. Search results arrive incrementally, with `search.pending` and per-provider `search.errors`. A new search cancels the last query. Playing an early hit keeps listening for matching backups from that search until it finishes or is replaced. The UI can keep displaying results while music plays.
 
@@ -67,9 +83,14 @@ Read `state()` on each render or use `subscribe()` for a Tokio watch receiver. C
 | Repeat | `player.set_repeat(Repeat::One)`, `Repeat::All` or `Repeat::Off` |
 | Crossfade | `player.set_crossfade(Duration::from_secs(4))` |
 | Play an official widget | `player.play(Embed::youtube(video_id))` or `player.play(Embed::soundcloud(track_url))` |
+| Edit the queue | `player.play_next(hit)`, `player.move_item(from, to)`, `player.remove(index)`, `player.shuffle()` |
+| Prepare a song on hover | `player.prepare(hit)` |
+| Preload the next track | `player.set_preload(Preload::Immediately)`, `Preload::Ahead(duration)` or `Preload::Off` |
+| Show lyrics | `player.set_lyrics(true)`, then read `state.lyrics` and `state.lyric_line()` |
+| Play a song known by name | `player.play(Hit::song(artist, title))` with a fallback such as YouTube |
 | Stop and clear the queue | `player.stop()` |
 
-Use `state.queue`, `index`, `duration`, `volume`, `source` and the 32 values in `spectrum` for the player view. Position follows frames consumed by the mixer. Hardware latency is additional. Files use the filename as the title and seek through the Glyph decoder. Built-in catalogs and YouTube jump to the requested position with HTTP ranges. MP3 files are still downloaded up to that point. Custom streams without `AudioStream::seek_to` reopen and decode up to it. The next track is prepared ten seconds before the current one ends. If the output device disappears, playback continues on the default device. A failed track remains selected with `Status::Failed` and `state.error`. Call `resume()` to retry or `next()` to skip. Dropping the last handle stops playback.
+Use `state.queue`, `index`, `duration`, `volume`, `source` and the 32 values in `spectrum` for the player view. Position follows frames consumed by the mixer. Hardware latency is additional. Files use the filename as the title and seek through the Glyph decoder. Built-in catalogs and YouTube jump to the requested position with HTTP ranges. MP3 files are still downloaded up to that point. Custom streams without `AudioStream::seek_to` reopen and decode up to it. If the output device disappears, playback continues on the default device. A failed track remains selected with `Status::Failed` and `state.error`. Call `resume()` to retry or `next()` to skip. Dropping the last handle stops playback.
 
 The [player example](examples/player.rs) plays local files and optional widgets in order without an app runtime.
 
@@ -89,6 +110,48 @@ cargo run --locked --features engine --example player -- first.wav second.mp3 --
 
 The managed player sends PCM through Glyph's equalizer and analyzer to the default output. Use the native controller below for manual gapless preloading, output selection and native effects. The [platform requirements](#glyph-audio-engine) apply to both players. Supply authorized local files and observe each catalog's credit and license requirements.
 
+## Preloading
+
+By default the next track is found, opened and buffered ten seconds before the current one ends. `Preload::Immediately` does this as soon as the current track plays, so skipping starts without a wait. It opens one extra connection per track, even for tracks nobody plays. `Preload::Off` prepares a track only for a crossfade. `state.next_ready` is the queue index that can start at once.
+
+`player.prepare(item)` opens any single song in advance, for example while the pointer rests on a search result. Playing the same item within two minutes uses that connection. In one live check with a catalog MP3, playback began 7 ms after the click instead of 664 ms.
+
+## Lyrics, covers and albums
+
+With `.lyrics()` or `player.set_lyrics(true)`, the player loads lyrics for the current and the preloaded track.
+
+```rust
+use glyph_framework::{LyricsState, PlayerState};
+
+fn render_lyrics(state: &PlayerState) {
+    match &state.lyrics {
+        LyricsState::Found(lyrics) if lyrics.synced.is_empty() => println!("{}", lyrics.text()),
+        LyricsState::Found(lyrics) => {
+            let current = lyrics.line_at(state.position);
+            for (i, line) in lyrics.synced.iter().enumerate() {
+                let mark = if Some(i) == current { ">" } else { " " };
+                println!("{mark} {}", line.text);
+            }
+        }
+        LyricsState::Loading => println!("Loading lyrics"),
+        LyricsState::Missing => println!("No lyrics"),
+        LyricsState::Failed(error) => println!("{error}"),
+        LyricsState::Off => {}
+    }
+}
+```
+
+| Source | Lyrics |
+| --- | --- |
+| `online::LrcLib` | Synced or plain, registered by `.online()`. Sends artist, title and length to [LRCLIB](https://lrclib.net). Use `LrcLib::with_user_agent("MyApp/1.0")` to identify your app |
+| `online::YouTube` | Plain, for songs with a YouTube source. Show the supplier in `lyrics.credit` |
+| Local files | `song.lrc` next to `song.mp3` |
+| Your own | Implement `Provider::lyrics` for a catalog, or `LyricsProvider` and `sdk.register_lyrics(service)` |
+
+All sources are asked at the same time. The first synced text wins, then plain text in registration order. Without a player, call `sdk.lyrics(&hit).await?` or run the [lyrics example](examples/lyrics.rs). Lyrics are usually protected by copyright. Check that your app may show them.
+
+`hit.cover_url` and `hit.album` are filled where a catalog supplies them. YouTube has both for songs, the Internet Archive has a cover.
+
 ## Songs from YouTube
 
 `online::YouTube` finds songs through YouTube Music's search and resolves their audio with [r-dlp](https://github.com/glyphmusic/r-dlp). It needs no account, API key or external program and saves no media file. The feature is separate from `app`, so nothing contacts YouTube unless you enable and register it.
@@ -97,9 +160,9 @@ The managed player sends PCM through Glyph's equalizer and analyzer to the defau
 glyph-framework = { git = "https://github.com/glyphmusic/framework", branch = "main", features = ["app", "youtube"] }
 ```
 
-`Player::online_with_youtube()?` registers it as a fallback. For your own provider list, choose one of these.
+`Player::online_with_youtube()?` and `.youtube()` in the builder register it as a fallback. For your own provider list, choose one of these.
 
-* `sdk.register_fallback(YouTube::new()?, config)?` fetches only what is missing. A search asks YouTube only while no playable hit has the full title from the query, once the catalogs have finished or taken 800 ms. If every known source of a hit fails to start, the same recording is looked up there too. This also works for a `Hit` from your own library with an empty `sources` list.
+* `sdk.register_fallback(YouTube::new()?, config)?` fetches only what is missing. A search asks YouTube only while no playable hit has the full title from the query, once the catalogs have finished or taken 800 ms. If every known source of a hit fails to start, the same recording is looked up there too. This also works for `Hit::song(artist, title)` from your own library.
 * `sdk.register(YouTube::new()?, config)?` searches YouTube every time.
 
 `register_fallback` accepts any provider. Fallbacks always rank behind regular providers. YouTube gives some anonymous sessions only the first megabyte of each song. The provider checks this before playback and reports the source as failed. If direct audio is unavailable, the managed player shows the official YouTube widget instead, without crossfade, equalizer or spectrum. PCM callers get a `StartError`. The provider has no native URL for `PlayerController`, live streams are left out and only the first search page has results. YouTube can change its private endpoints at any time. You are responsible for the rights to the music and for following YouTube's terms.
@@ -129,7 +192,7 @@ fn start_mix(player: &Player, video_id: &str, track_url: &str) {
 }
 ```
 
-Crossfade defaults to off. While a PCM track with a known duration plays, Glyph prepares one successor ten seconds before the overlap. The gain ramps follow the incoming audio frames. Pause, resume and volume apply to both songs. `state.index` switches to the incoming song and `state.fading_from` identifies the outgoing song during the overlap. The maximum is 20 seconds, shortened for short songs or late starts. Set `Duration::ZERO` to disable future overlaps. An unknown end time or a successor that is still loading gives a sequential transition.
+Crossfade defaults to off. While a PCM track with a known duration plays, Glyph prepares one successor shortly before the overlap, see [Preloading](#preloading). The gain ramps follow the incoming audio frames. Pause, resume and volume apply to both songs. `state.index` switches to the incoming song and `state.fading_from` identifies the outgoing song during the overlap. The maximum is 20 seconds, shortened for short songs or late starts. Set `Duration::ZERO` to disable future overlaps. An unknown end time or a successor that is still loading gives a sequential transition.
 
 For one widget, call `player.play_embed(ProviderId::YouTube, video_id)` with `ProviderId` from `glyph_framework::engine`. You can also use `player.enqueue(Embed::soundcloud(track_url).with_metadata(title, artist))`. YouTube accepts video IDs and HTTPS links. SoundCloud accepts numeric track IDs and HTTPS links. Registered full-playback providers can supply `PlaybackSource::Embed` from `engine_track` in the same ranked search as other recordings. Built-in searches keep their existing catalogs.
 

@@ -22,7 +22,7 @@ impl Provider for Source {
             artist: "artist".into(),
             title: "title".into(),
             duration_ms: Some(4_000),
-            isrc: None,
+            ..Default::default()
         }])
     }
     async fn open(&self, _: &str) -> Result<Box<dyn AudioStream>, ProviderError> {

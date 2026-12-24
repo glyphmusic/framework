@@ -15,7 +15,7 @@ fn track(id: &str) -> Track {
         artist: "Nörth".into(),
         title: "It's  Quiet!".into(),
         duration_ms: Some(120_000),
-        isrc: None,
+        ..Default::default()
     }
 }
 

@@ -113,6 +113,8 @@ impl crate::Provider for Catalog {
                 id: track.id.clone(),
                 title: track.title.clone(),
                 artist: track.artist.clone(),
+                album: track.album.clone(),
+                cover_url: track.cover_url.clone(),
                 duration_ms: track.duration_ms,
                 isrc: track.isrc.clone(),
             })

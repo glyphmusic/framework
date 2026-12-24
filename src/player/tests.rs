@@ -24,7 +24,7 @@ impl Provider for Catalog {
             title: query.to_owned(),
             artist: "Example".into(),
             duration_ms: Some(200),
-            isrc: None,
+            ..Default::default()
         }])
     }
 
@@ -55,6 +55,10 @@ impl Provider for Catalog {
                 embed_id: "https://youtu.be/123456789ab".into(),
             },
         })
+    }
+
+    async fn lyrics(&self, id: &str) -> Result<Option<crate::Lyrics>, ProviderError> {
+        Ok((self.0 == "main").then(|| crate::Lyrics::from_lrc(&format!("[00:00.00]{id}"))))
     }
 
     fn embed(&self, id: &str) -> Option<Embed> {
@@ -102,7 +106,11 @@ fn setup() -> (Player, mixer::MixerSource, Arc<AtomicBool>) {
         sdk.register(Catalog(name, gate.clone()), ProviderConfig::default())
             .unwrap();
     }
-    (Player::spawn(sdk, device).unwrap(), audio, gate)
+    (
+        Player::spawn(sdk, device, PlayerState::default()).unwrap(),
+        audio,
+        gate,
+    )
 }
 
 async fn wait(player: &Player, predicate: impl Fn(&PlayerState) -> bool) -> PlayerState {
@@ -275,4 +283,47 @@ async fn paused_queue_transitions_resolve_ranked_widgets_without_starting_them()
         state.error.as_deref(),
         Some(PlayerError::Embed(_))
     ));
+}
+
+#[tokio::test]
+async fn queue_edits_follow_the_current_track_its_successor_and_its_lyrics() {
+    fn titles(state: &PlayerState) -> Vec<&str> {
+        state.queue.iter().map(QueueItem::title).collect()
+    }
+    let (player, _audio, _) = setup();
+    let mut hits = Vec::new();
+    for title in ["a", "b", "c", "d", "x"] {
+        hits.push(search(&player, title).await);
+    }
+    player.set_lyrics(true);
+    player.set_preload(Preload::Immediately);
+    player.play_queue(&hits[..4]);
+    wait(&player, |s| s.next_ready == Some(1)).await;
+    player.move_item(0, 2);
+    let state = wait(&player, |s| s.next_ready == Some(3)).await;
+    assert_eq!(titles(&state), ["b", "c", "a", "d"]);
+    assert_eq!(state.current().unwrap().title(), "a");
+
+    player.play_next(&hits[4]);
+    player.remove(0);
+    let state = wait(&player, |s| s.index == Some(1) && s.next_ready == Some(2)).await;
+    assert_eq!(titles(&state), ["c", "a", "x", "d"]);
+    let line = |s: &PlayerState| s.lyric_line().map(|line| line.text.clone());
+    wait(&player, |s| line(s).as_deref() == Some("a")).await;
+
+    // Removing the current track plays the one that moved into its place.
+    player.remove(1);
+    let state = wait(&player, |s| {
+        s.status == Status::Playing && line(s).as_deref() == Some("x")
+    })
+    .await;
+    assert_eq!(titles(&state), ["c", "x", "d"]);
+    assert_eq!(state.index, Some(1));
+    player.shuffle();
+    player.remove(2);
+    player.remove(1);
+    let state = wait(&player, |s| s.status == Status::Ended).await;
+    assert_eq!(titles(&state), ["c"]);
+    player.remove(0);
+    wait(&player, |s| s.status == Status::Idle && s.queue.is_empty()).await;
 }

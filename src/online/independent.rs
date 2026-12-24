@@ -33,6 +33,7 @@ pub(super) fn artist_results(query: &str) -> Vec<(Track, Url)> {
                     artist: ARTIST.into(),
                     duration_ms: (isrc == "USUAN1400011").then_some(125_074),
                     isrc: Some(isrc.into()),
+                    ..Track::default()
                 },
                 url,
             ))
@@ -102,8 +103,8 @@ pub(super) async fn archive_results(
                     id: id.into(),
                     artist: row["creator"].as_str()?.into(),
                     title: row["title"].as_str()?.into(),
-                    isrc: None,
-                    duration_ms: None,
+                    cover_url: Some(format!("https://archive.org/services/img/{id}")),
+                    ..Track::default()
                 },
                 url,
             ))

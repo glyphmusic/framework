@@ -1,12 +1,18 @@
 //! Background search and playback for synchronous and asynchronous UIs.
+mod builder;
 mod embeds;
+mod lyrics;
 mod output;
 #[cfg(test)]
 mod tests;
 
-use crate::{Framework, Hit, ProviderError, Search, Source, StartError};
+use crate::{
+    Framework, Hit, LyricLine, Lyrics, ProviderError, RegistrationError, Search, Source, StartError,
+};
+pub use builder::PlayerBuilder;
 pub use embeds::Embed;
 use embeds::Embeds;
+use lyrics::LyricsLoader;
 use output::{Device, Session, Update};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use thiserror::Error;
@@ -15,8 +21,11 @@ use tokio::{
     time::Instant,
 };
 
-/// Time to find and open the next track, including a slow first source.
-const PRELOAD_AHEAD: Duration = Duration::from_secs(10);
+const MAX_CROSSFADE: Duration = Duration::from_secs(20);
+/// Least time to open the next track before an overlap.
+const OVERLAP_LEAD: Duration = Duration::from_secs(3);
+/// Connections of a prepared track may be closed by the server after this.
+const PREPARED_FOR: Duration = Duration::from_secs(120);
 const REOPEN_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Error)]
@@ -27,6 +36,8 @@ pub enum PlayerError {
     Provider(#[from] ProviderError),
     #[error(transparent)]
     Startup(#[from] StartError),
+    #[error(transparent)]
+    Registration(#[from] RegistrationError),
     #[error("audio output: {0}")]
     Output(String),
     #[error("embed player: {0}")]
@@ -86,6 +97,37 @@ pub enum Repeat {
     Off,
     One,
     All,
+}
+
+/// When to find, open and buffer the next track in the queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preload {
+    /// Only for a crossfade, shortly before the overlap.
+    Off,
+    /// This long before the current track ends, if its length is known.
+    Ahead(Duration),
+    /// As soon as the current track plays. Skipping is then instant. Opens
+    /// one extra connection per track, even if it is never played.
+    Immediately,
+}
+
+impl Default for Preload {
+    fn default() -> Self {
+        Self::Ahead(Duration::from_secs(10))
+    }
+}
+
+/// Lyrics of the current track.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LyricsState {
+    /// Nothing is requested. See [`Player::set_lyrics`].
+    #[default]
+    Off,
+    Loading,
+    Found(Arc<Lyrics>),
+    Missing,
+    /// Asked again when the track is selected the next time.
+    Failed(ProviderError),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -150,6 +192,10 @@ pub struct PlayerState {
     pub repeat: Repeat,
     /// Requested overlap for automatic transitions. Zero plays them in sequence.
     pub crossfade: Duration,
+    pub preload: Preload,
+    /// Queue index that is opened and buffered, ready to start at once.
+    pub next_ready: Option<usize>,
+    pub lyrics: LyricsState,
     /// Outgoing queue index while the current item fades in.
     pub fading_from: Option<usize>,
     /// The official widget currently in use, including embeds resolved from a hit.
@@ -161,6 +207,14 @@ pub struct PlayerState {
 impl PlayerState {
     pub fn current(&self) -> Option<&QueueItem> {
         self.queue.get(self.index?)
+    }
+
+    /// The synced line sung right now. Empty text is an instrumental break.
+    pub fn lyric_line(&self) -> Option<&LyricLine> {
+        match &self.lyrics {
+            LyricsState::Found(lyrics) => lyrics.synced.get(lyrics.line_at(self.position)?),
+            _ => None,
+        }
     }
 }
 
@@ -177,6 +231,9 @@ impl Default for PlayerState {
             volume: 1.0,
             repeat: Repeat::Off,
             crossfade: Duration::ZERO,
+            preload: Preload::default(),
+            next_ready: None,
+            lyrics: LyricsState::Off,
             fading_from: None,
             embed: None,
             spectrum: [0.0; crate::engine::SPECTRUM_BANDS],
@@ -197,69 +254,42 @@ pub struct Player {
 impl Framework {
     /// Use a snapshot of the registered providers and their priorities.
     pub fn player(&self) -> Result<Player, PlayerError> {
-        Player::spawn(self.clone(), Device::default())
+        Player::builder().framework(self.clone()).build()
     }
 }
 
 impl Player {
+    /// Choose sources and settings in one chain, then call `build`.
+    pub fn builder() -> PlayerBuilder {
+        PlayerBuilder::default()
+    }
+
     /// A local player. No network requests or audio device access at startup.
     pub fn new() -> Result<Self, PlayerError> {
-        Framework::default().player()
+        Self::builder().build()
     }
 
     /// Register all four built-in catalogs. Network searches start on demand.
     #[cfg(feature = "online")]
     pub fn online() -> Result<Self, PlayerError> {
-        Self::catalogs()?.player()
+        Self::builder().online().build()
     }
 
     /// Like [`Player::online`], and fetch songs that no catalog has from
     /// YouTube. See [`crate::online::YouTube`].
     #[cfg(feature = "youtube")]
     pub fn online_with_youtube() -> Result<Self, PlayerError> {
-        let mut sdk = Self::catalogs()?;
-        sdk.register_fallback(
-            crate::online::YouTube::new()?,
-            crate::ProviderConfig {
-                search_timeout: Duration::from_secs(8),
-                start_timeout: Duration::from_secs(20),
-                ..Default::default()
-            },
-        )
-        .expect("the YouTube ID is distinct from the catalogs");
-        sdk.player()
+        Self::builder().online().youtube().build()
     }
 
-    #[cfg(feature = "online")]
-    fn catalogs() -> Result<Framework, PlayerError> {
-        use crate::online::{Catalog, OnlineProvider};
-        let mut sdk = Framework::default();
-        for catalog in [
-            Catalog::Incompetech,
-            Catalog::Commons,
-            Catalog::Openverse,
-            Catalog::InternetArchive,
-        ] {
-            sdk.register(
-                OnlineProvider::new(catalog)?,
-                crate::ProviderConfig {
-                    start_timeout: Duration::from_secs(30),
-                    ..Default::default()
-                },
-            )
-            .expect("built-in catalogs have distinct IDs and valid timeouts");
-        }
-        Ok(sdk)
-    }
-
-    fn spawn(sdk: Framework, device: Device) -> Result<Self, PlayerError> {
+    fn spawn(sdk: Framework, device: Device, initial: PlayerState) -> Result<Self, PlayerError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let (commands, rx) = mpsc::unbounded_channel();
-        let (tx, state) = watch::channel(PlayerState::default());
+        let (tx, state) = watch::channel(initial.clone());
         let host = Arc::default();
-        let worker = Worker::new(sdk, device, Arc::clone(&host));
+        let worker = Worker::new(sdk, device, initial, Arc::clone(&host));
         std::thread::Builder::new()
             .name("glyph-framework".into())
             .spawn(move || {
@@ -318,6 +348,34 @@ impl Player {
         self.send(Command::Append(item.into()));
     }
 
+    /// Insert behind the current track.
+    pub fn play_next(&self, item: impl Into<QueueItem>) {
+        self.send(Command::Insert(item.into()));
+    }
+
+    /// Removing the current track goes on with the one behind it, or ends
+    /// playback if it was the last.
+    pub fn remove(&self, index: usize) {
+        self.send(Command::Remove(index));
+    }
+
+    /// Move a track to another index. Playback goes on without a break.
+    pub fn move_item(&self, from: usize, to: usize) {
+        self.send(Command::Move(from, to));
+    }
+
+    /// Put the tracks behind the current one into a random order.
+    pub fn shuffle(&self) {
+        self.send(Command::Shuffle);
+    }
+
+    /// Open and buffer a track that may be played soon, for example when the
+    /// pointer rests on a search result. A later `play` with the same item
+    /// starts at once. Keeps one track for up to two minutes.
+    pub fn prepare(&self, item: impl Into<QueueItem>) {
+        self.send(Command::Prepare(item.into()));
+    }
+
     pub fn play_at(&self, index: usize) {
         self.send(Command::Select(index));
     }
@@ -359,7 +417,18 @@ impl Player {
     /// Overlap consecutive PCM tracks for up to 20 seconds. An ongoing
     /// transition finishes with the duration it started with.
     pub fn set_crossfade(&self, duration: Duration) {
-        self.send(Command::Crossfade(duration.min(Duration::from_secs(20))));
+        self.send(Command::Crossfade(duration.min(MAX_CROSSFADE)));
+    }
+
+    pub fn set_preload(&self, preload: Preload) {
+        self.send(Command::Preload(preload));
+    }
+
+    /// Load lyrics for the current and every following track. Sends their
+    /// names to the registered lyrics services. Files use a `.lrc` file of
+    /// the same name next to them.
+    pub fn set_lyrics(&self, enabled: bool) {
+        self.send(Command::Lyrics(enabled));
     }
 
     /// Stop and clear the queue. Search results and preferences stay available.
@@ -380,6 +449,13 @@ enum Command {
     Volume(f32),
     Repeat(Repeat),
     Crossfade(Duration),
+    Preload(Preload),
+    Lyrics(bool),
+    Insert(QueueItem),
+    Remove(usize),
+    Move(usize, usize),
+    Shuffle,
+    Prepare(QueueItem),
 }
 
 struct Worker {
@@ -391,6 +467,9 @@ struct Worker {
     session: Option<Session>,
     preloaded: Option<(usize, Session)>,
     outgoing: Option<Session>,
+    /// Opened on request, not necessarily part of the queue.
+    prepared: Option<(QueueItem, Session, Instant)>,
+    lyrics: LyricsLoader,
     embeds: Embeds,
     /// Last restart after a lost output device.
     reopened: Option<Instant>,
@@ -400,17 +479,20 @@ impl Worker {
     fn new(
         sdk: Framework,
         device: Device,
+        state: PlayerState,
         host: Arc<crate::engine::embed::host::HostQueue>,
     ) -> Self {
         Self {
             sdk,
             device,
-            state: PlayerState::default(),
+            state,
             search: Search::default(),
             results: watch::Sender::new(Arc::default()),
             session: None,
             preloaded: None,
             outgoing: None,
+            prepared: None,
+            lyrics: LyricsLoader::default(),
             embeds: Embeds::new(host),
             reopened: None,
         }
@@ -437,6 +519,11 @@ impl Worker {
                         None => state.pending = false,
                     }
                     self.results.send_replace(self.state.search.clone());
+                }
+                Some((item, lyrics)) = self.lyrics.finished(), if self.lyrics.is_busy() => {
+                    if self.wants_lyrics() && self.state.current() == Some(&item) {
+                        self.state.lyrics = lyrics;
+                    }
                 }
                 result = async {
                     if let Some(session) = self.session.as_mut() {
@@ -478,6 +565,11 @@ impl Worker {
             } else {
                 self.transition();
             }
+            self.state.next_ready = self
+                .preloaded
+                .as_ref()
+                .filter(|(_, session)| session.ready_for_overlap())
+                .map(|(index, _)| *index);
             tx.send_replace(self.state.clone());
         }
     }
@@ -505,6 +597,11 @@ impl Worker {
                     search: self.state.search.clone(),
                     repeat: self.state.repeat,
                     crossfade: self.state.crossfade,
+                    preload: self.state.preload,
+                    lyrics: match self.state.lyrics {
+                        LyricsState::Off => LyricsState::Off,
+                        _ => LyricsState::Missing,
+                    },
                     volume: self.state.volume,
                     queue: Arc::new(items),
                     ..Default::default()
@@ -574,20 +671,148 @@ impl Worker {
             }
             Command::Repeat(repeat) => self.state.repeat = repeat,
             Command::Crossfade(duration) => self.state.crossfade = duration,
+            Command::Preload(preload) => {
+                self.state.preload = preload;
+                if preload == Preload::Off {
+                    self.preloaded = None;
+                }
+            }
+            Command::Lyrics(enabled) => {
+                self.state.lyrics = if enabled {
+                    LyricsState::Missing
+                } else {
+                    self.lyrics = LyricsLoader::default();
+                    LyricsState::Off
+                };
+                self.show_lyrics();
+            }
+            Command::Insert(item) => match self.state.index {
+                Some(index) if self.state.status != Status::Ended => {
+                    self.edit(|queue| queue.insert(index + 1, item));
+                    self.remap(|i| if i > index { i + 1 } else { i });
+                }
+                _ => self.handle(Command::Append(item)),
+            },
+            Command::Remove(index) if index < self.state.queue.len() => self.remove(index),
+            Command::Move(from, to) => {
+                let len = self.state.queue.len();
+                if from < len && to < len && from != to {
+                    self.edit(|queue| {
+                        let item = queue.remove(from);
+                        queue.insert(to, item);
+                    });
+                    self.remap(|i| match i {
+                        i if i == from => to,
+                        i if from < i && i <= to => i - 1,
+                        i if to <= i && i < from => i + 1,
+                        i => i,
+                    });
+                }
+            }
+            Command::Remove(_) => {}
+            Command::Shuffle => {
+                let start = self.state.index.map_or(0, |i| i + 1);
+                self.edit(|queue| shuffle(&mut queue[start..]));
+                self.state.fading_from = self.state.fading_from.filter(|&i| i < start);
+            }
+            Command::Prepare(item) => {
+                if self.wants_lyrics() {
+                    self.lyrics.get(&self.sdk, &item);
+                }
+                let known = self
+                    .prepared
+                    .as_ref()
+                    .is_some_and(|(have, _, at)| *have == item && at.elapsed() < PREPARED_FOR);
+                if !known {
+                    let session = self.open(item.clone(), Duration::ZERO);
+                    self.prepared = Some((item, session, Instant::now()));
+                }
+            }
         }
     }
 
-    fn prepare(&self, index: usize, position: Duration) -> Session {
+    /// Queue positions change, so a preloaded successor may be another track.
+    fn edit(&mut self, change: impl FnOnce(&mut Vec<QueueItem>)) {
+        let next = self
+            .preloaded
+            .take()
+            .map(|(index, session)| (self.state.queue[index].clone(), session));
+        change(Arc::make_mut(&mut self.state.queue));
+        // Keep the connection if the same track gets chosen again.
+        if let Some((item, session)) = next {
+            self.prepared = Some((item, session, Instant::now()));
+        }
+    }
+
+    fn remap(&mut self, to: impl Fn(usize) -> usize) {
+        self.state.index = self.state.index.map(&to);
+        self.state.fading_from = self.state.fading_from.map(&to);
+    }
+
+    fn remove(&mut self, index: usize) {
+        if self.state.queue.len() == 1 {
+            return self.handle(Command::Replace(Vec::new()));
+        }
+        self.edit(|queue| {
+            queue.remove(index);
+        });
+        if self.state.fading_from == Some(index) {
+            self.outgoing = None;
+            self.state.fading_from = None;
+        }
+        let current = self.state.index == Some(index);
+        self.remap(|i| if i > index { i - 1 } else { i });
+        if !current {
+            return;
+        }
+        let paused = self.state.status == Status::Paused;
+        let idle = matches!(self.state.status, Status::Ended | Status::Failed);
+        if index < self.state.queue.len() && !idle {
+            // The files at both positions may differ in length.
+            self.state.duration = None;
+            self.start(index, Duration::ZERO, paused);
+        } else {
+            let index = index.min(self.state.queue.len() - 1);
+            self.session = None;
+            self.select(index, Duration::ZERO, false);
+            self.state.status = Status::Ended;
+        }
+    }
+
+    fn wants_lyrics(&self) -> bool {
+        self.state.lyrics != LyricsState::Off
+    }
+
+    fn show_lyrics(&mut self) {
+        if self.wants_lyrics() {
+            self.state.lyrics = match self.state.current() {
+                Some(item) => self.lyrics.get(&self.sdk, item),
+                None => LyricsState::Missing,
+            };
+        }
+    }
+
+    /// Take over a prepared connection, or open the track now.
+    fn acquire(&mut self, index: usize, position: Duration) -> Session {
+        let item = self.state.queue[index].clone();
+        let ready = self.prepared.take_if(|(have, session, at)| {
+            position.is_zero()
+                && *have == item
+                && session.is_usable()
+                && at.elapsed() < PREPARED_FOR
+        });
+        match ready {
+            Some((_, session, _)) => session,
+            None => self.open(item, position),
+        }
+    }
+
+    fn open(&self, item: QueueItem, position: Duration) -> Session {
         let results = SearchUpdates {
             latest: self.state.search.clone(),
             updates: self.results.subscribe(),
         };
-        Session::start(
-            self.sdk.clone(),
-            self.state.queue[index].clone(),
-            position,
-            results,
-        )
+        Session::start(self.sdk.clone(), item, position, results)
     }
 
     fn cancel_transition(&mut self) {
@@ -606,8 +831,15 @@ impl Worker {
         if index >= self.state.queue.len() {
             return;
         }
+        let ready = self
+            .preloaded
+            .take()
+            .filter(|(next, session)| *next == index && position.is_zero() && session.is_usable());
         self.cancel_transition();
-        self.session = Some(self.prepare(index, position));
+        self.session = Some(match ready {
+            Some((_, session)) => session,
+            None => self.acquire(index, position),
+        });
         self.select(index, position, paused);
     }
 
@@ -629,6 +861,7 @@ impl Worker {
         self.state.error = None;
         self.state.source = None;
         self.state.spectrum.fill(0.0);
+        self.show_lyrics();
     }
 
     fn successor(&self, natural: bool) -> Option<usize> {
@@ -645,9 +878,8 @@ impl Worker {
     }
 
     fn transition(&mut self) {
-        let current = self.session.as_ref().unwrap();
         if self.outgoing.is_some() {
-            if !current.faded_in() {
+            if !self.session.as_ref().unwrap().faded_in() {
                 return;
             }
             self.outgoing = None;
@@ -661,19 +893,38 @@ impl Worker {
         {
             self.preloaded = None;
         }
-        let (Some(next), Some(duration)) = (next, self.state.duration) else {
+        let Some(next) = next else {
             return;
         };
         if matches!(self.state.queue[next], QueueItem::Embed(_)) {
             return;
         }
-        let overlap = self.state.crossfade.min(duration / 2);
-        let left = duration.saturating_sub(self.state.position);
-        if self.state.status != Status::Playing || left.is_zero() {
+        if self.state.status != Status::Playing {
             return;
         }
-        if self.preloaded.is_none() && left <= overlap + PRELOAD_AHEAD {
-            self.preloaded = Some((next, self.prepare(next, Duration::ZERO)));
+        // An unknown length allows an early start, but no overlap.
+        let (overlap, left) = match self.state.duration {
+            Some(duration) => (
+                self.state.crossfade.min(duration / 2),
+                duration.saturating_sub(self.state.position),
+            ),
+            None => (Duration::ZERO, Duration::MAX),
+        };
+        if left.is_zero() {
+            return;
+        }
+        let due = match self.state.preload {
+            Preload::Immediately => true,
+            Preload::Off => !overlap.is_zero() && left <= overlap + OVERLAP_LEAD,
+            Preload::Ahead(_) if overlap.is_zero() && self.state.duration.is_none() => false,
+            Preload::Ahead(ahead) if overlap.is_zero() => left <= ahead,
+            Preload::Ahead(ahead) => left <= overlap.saturating_add(ahead.max(OVERLAP_LEAD)),
+        };
+        if self.preloaded.is_none() && due {
+            self.preloaded = Some((next, self.acquire(next, Duration::ZERO)));
+            if self.wants_lyrics() {
+                self.lyrics.get(&self.sdk, &self.state.queue[next]);
+            }
         }
         if !overlap.is_zero()
             && left <= overlap
@@ -683,6 +934,7 @@ impl Worker {
                 .is_some_and(|(_, s)| s.ready_for_overlap())
         {
             let (_, mut incoming) = self.preloaded.take().unwrap();
+            let current = self.session.as_ref().unwrap();
             current.overlap(&mut incoming, left);
             self.outgoing = self.session.replace(incoming);
             self.state.fading_from = self.state.index;
@@ -704,12 +956,16 @@ impl Worker {
         };
         // A seek can reach EOF while paused, including on an unknown-length stream.
         let paused = natural && self.state.status == Status::Paused;
-        if let Some((_, session)) = self.preloaded.take().filter(|(index, _)| *index == next) {
-            self.cancel_transition();
-            self.session = Some(session);
-            self.select(next, Duration::ZERO, paused);
-        } else {
-            self.start(next, Duration::ZERO, paused);
-        }
+        self.start(next, Duration::ZERO, paused);
+    }
+}
+
+/// Fisher-Yates with the standard library's per-process random keys.
+fn shuffle(items: &mut [QueueItem]) {
+    use std::hash::{BuildHasher, RandomState};
+    let random = RandomState::new();
+    for last in (1..items.len()).rev() {
+        let pick = random.hash_one(last) % (last as u64 + 1);
+        items.swap(last, pick as usize);
     }
 }
