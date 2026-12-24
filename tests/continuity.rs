@@ -125,3 +125,51 @@ async fn warm_and_cold_handoffs_preserve_exact_stereo_frames_across_two_failures
         assert_eq!(play.source.provider, "good");
     }
 }
+
+/// Breaks at frame 13 on the first open only, like an expired link.
+struct Expiring(std::sync::Mutex<usize>);
+struct Once(Frames, bool);
+
+#[async_trait]
+impl Provider for Expiring {
+    fn id(&self) -> &str {
+        "only"
+    }
+    async fn search(&self, query: &str) -> Result<Vec<Track>, ProviderError> {
+        Source("only", 1, 1).search(query).await
+    }
+    async fn open(&self, _: &str) -> Result<Box<dyn AudioStream>, ProviderError> {
+        let mut opened = self.0.lock().unwrap();
+        *opened += 1;
+        let frames = Frames {
+            id: "only",
+            block: 1,
+            frame: 0,
+        };
+        Ok(Box::new(Once(frames, *opened == 1)))
+    }
+}
+
+#[async_trait]
+impl AudioStream for Once {
+    async fn next_chunk(&mut self) -> Result<Option<PcmChunk>, ProviderError> {
+        if self.1 && self.0.frame == 13 {
+            return Err(ProviderError::Unavailable);
+        }
+        self.0.next_chunk().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lone_source_is_opened_again_without_losing_or_repeating_frames() {
+    let mut sdk = Framework::default();
+    sdk.register(Expiring(Default::default()), ProviderConfig::default())
+        .unwrap();
+    let mut search = sdk.search("title");
+    while search.next().await.is_some() {}
+    let mut play = sdk.start(&search.hits()[0]).await.unwrap();
+    verify_pcm(&mut play).await;
+    assert_eq!(play.switches.len(), 1);
+    assert_eq!(play.switches[0].frame, 13);
+    assert_eq!(play.switches[0].from, play.switches[0].to);
+}

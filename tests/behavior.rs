@@ -401,3 +401,83 @@ async fn automatic_playback_never_substitutes_a_preview_for_a_recording() {
         .unwrap();
     assert!(sdk.start_exact(meta).await.is_err());
 }
+
+/// Counts searches, so that tests can see when a fallback was asked.
+struct Counted(Stub, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[async_trait]
+impl Provider for Counted {
+    fn id(&self) -> &str {
+        self.0.name
+    }
+    async fn search(&self, _: &str) -> Result<Vec<Track>, ProviderError> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.search("song").await
+    }
+    async fn open(&self, id: &str) -> Result<Box<dyn AudioStream>, ProviderError> {
+        self.0.open(id).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_is_asked_only_for_missing_songs_and_after_failed_starts() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for (catalog, title, slow, searched, played) in [
+        // The catalog has the song: never asked.
+        ("catalog", "Song", 20, 0, "catalog"),
+        // Another song came back: asked once the catalog is done.
+        ("catalog", "Another recording", 20, 1, "fallback"),
+        // The catalog is slow: asked alongside after the head start.
+        ("catalog", "Another recording", 5_000, 1, "fallback"),
+        // The song is listed but does not play: looked up on start.
+        ("reject", "Song", 20, 1, "fallback"),
+    ] {
+        let asked = std::sync::Arc::default();
+        let mut sdk = Framework::default();
+        let mut extra = stub("fallback", 5);
+        extra.results.as_mut().unwrap()[0].title = "Song".into();
+        // Priority zero must not put a fallback in front of a catalog.
+        sdk.register_fallback(Counted(extra, std::sync::Arc::clone(&asked)), config(0))
+            .unwrap();
+        let mut main = stub(catalog, slow);
+        main.results.as_mut().unwrap()[0].title = title.into();
+        let mut patient = config(1);
+        patient.search_timeout = ms(10_000);
+        sdk.register(main, patient).unwrap();
+
+        let begin = Instant::now();
+        let mut search = sdk.search("song");
+        let row = loop {
+            search.next().await.expect("song was not found");
+            if let Some(row) = search.hits().iter().position(|h| h.title == "Song") {
+                break row;
+            }
+        };
+        assert!(begin.elapsed() < ms(900));
+        let hit = search.hits()[row].clone();
+        let playback = sdk.start(&hit).await.unwrap();
+        assert_eq!(playback.source.provider, played);
+        while search.next().await.is_some() {}
+        assert_eq!(asked.load(SeqCst), searched, "{catalog} {title} {slow}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_preferred_source_is_overtaken_but_stays_a_backup() {
+    let mut sdk = Framework::default();
+    let mut slow = stub("slow", 1);
+    slow.open_ms = 20_000;
+    let mut patient = config(1);
+    patient.start_timeout = ms(30_000);
+    sdk.register(slow, patient).unwrap();
+    sdk.register(stub("quick", 1), config(2)).unwrap();
+    let hit = merged(&sdk).await;
+    let mut playback = sdk.start(&hit).await.unwrap();
+    assert_eq!(playback.source.provider, "quick");
+    assert!(playback.opened_after < ms(3_000));
+    assert!(playback.failed_attempts.is_empty());
+    // "quick" ends long before the known duration. "slow" takes over there.
+    while playback.next_chunk().await.is_ok_and(|c| c.is_some()) {}
+    assert_eq!(playback.failed_attempts[0].source.provider, "quick");
+    assert_eq!(playback.failed_attempts[1].source.provider, "slow");
+}

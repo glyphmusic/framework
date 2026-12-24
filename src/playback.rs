@@ -1,8 +1,19 @@
-use crate::{async_trait, Capabilities, Framework, Hit, Provider, ProviderError, Search, Source};
+use crate::{
+    async_trait, Capabilities, Entry, Framework, Hit, Provider, ProviderError, Search, Source,
+};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use thiserror::Error;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tokio::time::{timeout, Instant};
+
+/// Head start of the preferred provider before the next one starts alongside.
+const HEDGE_AFTER: Duration = Duration::from_millis(2_500);
+/// Reopening the only source is the last resort, not a loop.
+const MAX_RECONNECTS: usize = 5;
+/// Catalog durations are rounded or wrong by a few seconds. A lone source
+/// ending within this margin of the expected end has simply finished.
+const LONE_EOF_MARGIN_MS: u128 = 5_000;
 
 /// Interleaved signed 16-bit PCM. Each chunk holds one or more complete frames.
 #[derive(Debug, PartialEq, Eq)]
@@ -34,6 +45,31 @@ pub trait AudioStream: Send {
     /// next read starts at this zero-based frame. False must leave it at zero.
     async fn seek_to_frame(&mut self, _frame: u64) -> Result<bool, ProviderError> {
         Ok(false)
+    }
+
+    /// Optional exact seek by time on a newly opened stream. Return the
+    /// zero-based frame at which the next read starts. None must leave the
+    /// stream at zero.
+    async fn seek_to(&mut self, _position: Duration) -> Result<Option<u64>, ProviderError> {
+        Ok(None)
+    }
+}
+
+/// Where a decoder starts, resolved once it knows the sample rate.
+#[cfg(any(feature = "engine", feature = "online"))]
+#[derive(Clone, Copy)]
+pub(crate) enum Target {
+    Frame(u64),
+    Time(Duration),
+}
+
+#[cfg(any(feature = "engine", feature = "online"))]
+impl Target {
+    pub(crate) fn frame(self, rate: u32) -> u64 {
+        match self {
+            Self::Frame(frame) => frame,
+            Self::Time(time) => (time.as_secs_f64() * f64::from(rate)).round() as u64,
+        }
     }
 }
 
@@ -149,8 +185,9 @@ type ReadyStream = (Box<dyn AudioStream>, PcmChunk);
 pub(crate) enum StartMode {
     Ranked,
     Exact,
+    /// Start at this position where the source can seek, else at zero.
     #[cfg(feature = "engine")]
-    Managed,
+    Managed(Duration),
 }
 
 pub(crate) enum Resolved<T> {
@@ -169,7 +206,12 @@ impl<T> Resolved<T> {
     }
 }
 
-type Primed = (Box<dyn AudioStream>, Duration, PcmChunk);
+pub(crate) struct Primed {
+    stream: Box<dyn AudioStream>,
+    opened: Duration,
+    first: PcmChunk,
+    frame: u64,
+}
 
 impl StartMode {
     /// Resolve a candidate once under its startup budget. Only the managed
@@ -182,7 +224,7 @@ impl StartMode {
     ) -> Result<Resolved<Primed>, ProviderError> {
         let id = &source.track_id;
         #[cfg(feature = "engine")]
-        if self == Self::Managed {
+        if let Self::Managed(offset) = self {
             match provider.engine_track(id).await {
                 Ok(item) => {
                     item.validate(provider.capabilities())?;
@@ -194,27 +236,86 @@ impl StartMode {
                             .map_err(|_| ProviderError::Unavailable)?;
                         return Ok(Resolved::Embed(widget, source.clone()));
                     }
-                    return first_block(item.decode()?, started).await;
+                    if !offset.is_zero() {
+                        let stream = item.clone().decode()?;
+                        match first_block(stream, started, offset).await {
+                            Err(ProviderError::Truncated) => {}
+                            result => return result,
+                        }
+                    }
+                    return first_block(item.decode()?, started, Duration::ZERO).await;
                 }
                 Err(ProviderError::Unavailable) => {}
                 Err(error) => return Err(error),
             }
+            if !offset.is_zero() {
+                match first_block(provider.open(id).await?, started, offset).await {
+                    Err(ProviderError::Truncated) => {}
+                    result => return result,
+                }
+            }
         }
-        first_block(provider.open(id).await?, started).await
+        first_block(provider.open(id).await?, started, Duration::ZERO).await
     }
+}
+
+/// Try one provider's IDs in order under its shared startup budget.
+async fn try_group(
+    group: Vec<Candidate>,
+    started: Instant,
+    mode: StartMode,
+) -> (Vec<AttemptFailure>, Option<(Candidate, Resolved<Primed>)>) {
+    let began = Instant::now();
+    let mut attempts = Vec::new();
+    for candidate in group {
+        let remaining = candidate.timeout.saturating_sub(began.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        let prime = mode.prime(candidate.provider.as_ref(), &candidate.source, started);
+        match timeout(remaining, prime)
+            .await
+            .unwrap_or(Err(ProviderError::Timeout))
+        {
+            Ok(primed) => return (attempts, Some((candidate, primed))),
+            Err(error) => {
+                candidate.provider.stream_failed(&candidate.source.track_id);
+                attempts.push(AttemptFailure {
+                    source: candidate.source,
+                    error,
+                });
+            }
+        }
+    }
+    (attempts, None)
 }
 
 async fn first_block(
     mut stream: Box<dyn AudioStream>,
     started: Instant,
+    offset: Duration,
 ) -> Result<Resolved<Primed>, ProviderError> {
     let opened = started.elapsed();
+    let frame = if offset.is_zero() {
+        None
+    } else {
+        stream.seek_to(offset).await?
+    };
     let first = stream
         .next_chunk()
         .await?
-        .ok_or(ProviderError::InvalidAudio)?
+        .ok_or(match frame {
+            // The position lies behind the real end of the recording.
+            Some(_) => ProviderError::Truncated,
+            None => ProviderError::InvalidAudio,
+        })?
         .validate()?;
-    Ok(Resolved::Pcm((stream, opened, first)))
+    Ok(Resolved::Pcm(Primed {
+        stream,
+        opened,
+        first,
+        frame: frame.unwrap_or(0),
+    }))
 }
 
 /// Keep one decoded block covering the next frame, without letting the
@@ -290,7 +391,19 @@ pub struct Playback {
     keep_warm: bool,
     standby: Option<Standby>,
     following: Option<Box<Following>>,
-    recovery: Option<(ProviderError, Instant)>,
+    recovery: Option<Recovery>,
+    active: Candidate,
+    reconnects: usize,
+    /// Frame of the last reconnect. Another one needs progress since then.
+    reconnected_at: Option<u64>,
+}
+
+struct Recovery {
+    cause: ProviderError,
+    detected: Instant,
+    /// The stream ended without an error and there was no other source. If
+    /// reopening it finds no more audio, this was the regular end.
+    lone_eof: bool,
 }
 
 impl Playback {
@@ -350,14 +463,18 @@ impl Playback {
                 .await
                 .unwrap_or(Err(ProviderError::Timeout))
                 .and_then(|next| next.map(|c| self.cursor.check(c)).transpose());
+            let lone = self.backups.is_empty() && self.following.is_none();
+            let margin = if lone { LONE_EOF_MARGIN_MS } else { 1_000 };
+            let mut lone_eof = false;
             let failure = match result {
                 Ok(Some(chunk)) => return self.deliver(chunk),
                 Ok(None)
-                    if (!self.backups.is_empty() || self.following.is_some())
+                    if (!lone || self.can_reconnect())
                         && self.expected_ms.is_some_and(|end| {
-                            self.position().as_millis() + 1_000 < u128::from(end)
+                            self.position().as_millis() + margin < u128::from(end)
                         }) =>
                 {
+                    lone_eof = lone;
                     ProviderError::Truncated
                 }
                 Ok(None) => {
@@ -373,14 +490,49 @@ impl Playback {
                 source: self.source.clone(),
                 error: failure.clone(),
             });
-            self.recovery = Some((failure, Instant::now()));
-            self.recover().await?
+            self.active
+                .provider
+                .stream_failed(&self.active.source.track_id);
+            self.recovery = Some(Recovery {
+                cause: failure,
+                detected: Instant::now(),
+                lone_eof,
+            });
+            match self.recover().await? {
+                Some(chunk) => chunk,
+                None => return Ok(None),
+            }
         } else if self.recovery.is_some() {
-            self.recover().await?
+            match self.recover().await? {
+                Some(chunk) => chunk,
+                None => return Ok(None),
+            }
         } else {
             return Ok(None);
         };
         self.deliver(chunk)
+    }
+
+    fn can_reconnect(&self) -> bool {
+        self.reconnects < MAX_RECONNECTS && self.reconnected_at != Some(self.cursor.frame)
+    }
+
+    fn switch_to(&mut self, candidate: Candidate, stream: Box<dyn AudioStream>) {
+        let recovery = self.recovery.take().unwrap();
+        self.switches.push(SourceSwitch {
+            from: self.source.clone(),
+            to: candidate.source.clone(),
+            frame: self.cursor.frame,
+            cause: recovery.cause,
+            recovery_time: recovery.detected.elapsed(),
+        });
+        self.source = candidate.source.clone();
+        self.read_timeout = candidate.timeout;
+        self.active = candidate;
+        self.stream = Some(stream);
+        if self.keep_warm {
+            self.enable_standby();
+        }
     }
 
     fn deliver(&mut self, chunk: PcmChunk) -> Result<Option<PcmChunk>, ProviderError> {
@@ -421,7 +573,8 @@ impl Playback {
         }
     }
 
-    async fn recover(&mut self) -> Result<PcmChunk, ProviderError> {
+    /// None is the regular end of a recording shorter than its metadata.
+    async fn recover(&mut self) -> Result<Option<PcmChunk>, ProviderError> {
         let mut group = String::new();
         let mut began = Instant::now();
         loop {
@@ -461,21 +614,31 @@ impl Playback {
             let candidate = self.backups.pop_front().unwrap();
             match result {
                 Ok((stream, block)) => {
-                    let (cause, detected) = self.recovery.take().unwrap();
-                    self.switches.push(SourceSwitch {
-                        from: self.source.clone(),
-                        to: candidate.source.clone(),
-                        frame: self.cursor.frame,
-                        cause,
-                        recovery_time: detected.elapsed(),
+                    self.switch_to(candidate, stream);
+                    return Ok(Some(block));
+                }
+                Err(error) => {
+                    candidate.provider.stream_failed(&candidate.source.track_id);
+                    self.failed_attempts.push(AttemptFailure {
+                        source: candidate.source,
+                        error,
                     });
-                    self.source = candidate.source;
-                    self.read_timeout = candidate.timeout;
-                    self.stream = Some(stream);
-                    if self.keep_warm {
-                        self.enable_standby();
-                    }
-                    return Ok(block);
+                }
+            }
+        }
+        // Nothing else has this recording. A dropped connection or an expired
+        // link is often fixed by opening the same source again.
+        if self.can_reconnect() {
+            let candidate = self.active.clone();
+            let result = timeout(candidate.timeout, self.cursor.resume(&candidate))
+                .await
+                .unwrap_or(Err(ProviderError::Timeout));
+            self.reconnects += 1;
+            self.reconnected_at = Some(self.cursor.frame);
+            match result {
+                Ok((stream, block)) => {
+                    self.switch_to(candidate, stream);
+                    return Ok(Some(block));
                 }
                 Err(error) => self.failed_attempts.push(AttemptFailure {
                     source: candidate.source,
@@ -483,7 +646,11 @@ impl Playback {
                 }),
             }
         }
-        Err(self.recovery.take().unwrap().0)
+        let recovery = self.recovery.take().unwrap();
+        if recovery.lone_eof {
+            return Ok(None);
+        }
+        Err(recovery.cause)
     }
 }
 
@@ -493,17 +660,7 @@ impl Framework {
             .iter()
             .enumerate()
             .filter(|(_, entry)| entry.provider.capabilities() == Capabilities::FullPlayback)
-            .flat_map(move |(rank, entry)| {
-                sources
-                    .iter()
-                    .filter(move |s| s.provider == entry.id)
-                    .map(move |s| Candidate {
-                        source: s.clone(),
-                        provider: entry.provider.clone(),
-                        timeout: entry.config.start_timeout,
-                        rank,
-                    })
-            })
+            .flat_map(move |(rank, entry)| entry.candidates(rank, sources))
     }
 
     /// Begin on an early hit and retain the unfinished search for mid-song
@@ -568,14 +725,48 @@ impl Framework {
         hit: &Hit,
         mode: StartMode,
     ) -> Result<Resolved<Playback>, StartError> {
-        self.start_candidates(
-            &hit.sources,
-            hit.duration_ms,
-            Instant::now(),
-            Vec::new(),
-            mode,
-        )
-        .await
+        let started = Instant::now();
+        match self
+            .start_candidates(&hit.sources, hit.duration_ms, started, Vec::new(), mode)
+            .await
+        {
+            Err(failure) => self.rescue(hit, started, failure.attempts, mode).await,
+            started => started,
+        }
+    }
+
+    /// Every known source failed. Ask the fallback providers for the same
+    /// recording, then let the managed player show an official widget.
+    async fn rescue(
+        &self,
+        hit: &Hit,
+        started: Instant,
+        mut attempts: Vec<AttemptFailure>,
+        mode: StartMode,
+    ) -> Result<Resolved<Playback>, StartError> {
+        let found = self.find_elsewhere(hit).await;
+        if !found.is_empty() {
+            match self
+                .start_candidates(&found, hit.duration_ms, started, attempts, mode)
+                .await
+            {
+                Err(failure) => attempts = failure.attempts,
+                started => return started,
+            }
+        }
+        #[cfg(feature = "engine")]
+        if matches!(mode, StartMode::Managed(_)) {
+            for candidate in self.ranked(&hit.sources).chain(self.ranked(&found)) {
+                let widget = candidate
+                    .provider
+                    .embed(&candidate.source.track_id)
+                    .and_then(|e| e.with_metadata(&hit.title, &hit.artist).validated().ok());
+                if let Some(widget) = widget {
+                    return Ok(Resolved::Embed(widget, candidate.source));
+                }
+            }
+        }
+        Err(StartError { attempts })
     }
 
     /// Start immediately, then consume further search completions only if all
@@ -617,7 +808,8 @@ impl Framework {
                 }
             }
             if !search.advance().await {
-                return Err(StartError { attempts });
+                let hit = search.hits()[row].clone();
+                return self.rescue(&hit, started, attempts, mode).await;
             }
         }
     }
@@ -630,66 +822,105 @@ impl Framework {
         mut attempts: Vec<AttemptFailure>,
         mode: StartMode,
     ) -> Result<Resolved<Playback>, StartError> {
-        for entry in &self.entries {
-            match entry.provider.capabilities() {
-                Capabilities::MetadataOnly => continue,
-                Capabilities::Preview if mode != StartMode::Exact => continue,
-                _ => {}
-            }
-            let provider_started = Instant::now();
-            for source in sources.iter().filter(|s| s.provider == entry.id) {
-                let remaining = entry
-                    .config
-                    .start_timeout
-                    .saturating_sub(provider_started.elapsed());
-                if remaining.is_zero() {
-                    break;
-                }
-                let prime = mode.prime(entry.provider.as_ref(), source, started);
-                match timeout(remaining, prime)
-                    .await
-                    .unwrap_or(Err(ProviderError::Timeout))
-                {
-                    #[cfg(feature = "engine")]
-                    Ok(Resolved::Embed(widget, source)) => {
-                        return Ok(Resolved::Embed(widget, source))
-                    }
-                    Ok(Resolved::Pcm((stream, opened_after, first))) => {
-                        let backups = self
-                            .ranked(sources)
-                            .skip_while(|c| c.source != *source)
-                            .skip(1)
-                            .collect();
-                        return Ok(Resolved::Pcm(Playback {
-                            source: source.clone(),
-                            opened_after,
-                            failed_attempts: attempts,
-                            cursor: Cursor {
-                                frame: 0,
-                                rate: first.sample_rate_hz,
-                                channels: first.channels,
-                            },
-                            #[cfg(feature = "engine")]
-                            processing: None,
-                            expected_ms,
-                            read_timeout: entry.config.start_timeout,
-                            backups,
-                            keep_warm: false,
-                            standby: None,
-                            following: None,
-                            recovery: None,
-                            switches: Vec::new(),
-                            first: Some(first),
-                            stream: Some(stream),
-                        }));
-                    }
-                    Err(error) => attempts.push(AttemptFailure {
-                        source: source.clone(),
-                        error,
-                    }),
+        let mut groups: VecDeque<Vec<Candidate>> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| match entry.provider.capabilities() {
+                Capabilities::MetadataOnly => false,
+                Capabilities::Preview => mode == StartMode::Exact,
+                Capabilities::FullPlayback => true,
+            })
+            .map(|(rank, entry)| entry.candidates(rank, sources).collect::<Vec<_>>())
+            .filter(|group| !group.is_empty())
+            .collect();
+        let mut running = JoinSet::new();
+        let mut launch = true;
+        loop {
+            if std::mem::take(&mut launch) {
+                if let Some(group) = groups.pop_front() {
+                    running.spawn(try_group(group, started, mode));
                 }
             }
+            // A slow provider keeps its full budget while the next one starts
+            // alongside. The first to deliver audio wins.
+            let done = if groups.is_empty() {
+                running.join_next().await
+            } else {
+                match timeout(HEDGE_AFTER, running.join_next()).await {
+                    Ok(done) => done,
+                    Err(_) => {
+                        launch = true;
+                        continue;
+                    }
+                }
+            };
+            let (failed, winner) = match done {
+                Some(Ok(result)) => result,
+                // A panicking adapter must not take the others down.
+                Some(Err(_)) => (Vec::new(), None),
+                None if groups.is_empty() => return Err(StartError { attempts }),
+                None => (Vec::new(), None),
+            };
+            attempts.extend(failed);
+            launch = true;
+            let Some((active, primed)) = winner else {
+                continue;
+            };
+            let primed = match primed {
+                Resolved::Pcm(primed) => primed,
+                #[cfg(feature = "engine")]
+                Resolved::Embed(widget, source) => return Ok(Resolved::Embed(widget, source)),
+            };
+            // Includes a preferred source that was still starting.
+            let backups = self
+                .ranked(sources)
+                .filter(|c| c.source != active.source)
+                .filter(|c| attempts.iter().all(|a| a.source != c.source))
+                .collect();
+            return Ok(Resolved::Pcm(Playback {
+                source: active.source.clone(),
+                opened_after: primed.opened,
+                failed_attempts: attempts,
+                cursor: Cursor {
+                    frame: primed.frame,
+                    rate: primed.first.sample_rate_hz,
+                    channels: primed.first.channels,
+                },
+                #[cfg(feature = "engine")]
+                processing: None,
+                expected_ms,
+                read_timeout: active.timeout,
+                backups,
+                keep_warm: false,
+                standby: None,
+                following: None,
+                recovery: None,
+                switches: Vec::new(),
+                first: Some(primed.first),
+                stream: Some(primed.stream),
+                active,
+                reconnects: 0,
+                reconnected_at: None,
+            }));
         }
-        Err(StartError { attempts })
+    }
+}
+
+impl Entry {
+    fn candidates<'a>(
+        &'a self,
+        rank: usize,
+        sources: &'a [Source],
+    ) -> impl Iterator<Item = Candidate> + 'a {
+        sources
+            .iter()
+            .filter(|s| s.provider == self.id)
+            .map(move |s| Candidate {
+                source: s.clone(),
+                provider: self.provider.clone(),
+                timeout: self.config.start_timeout,
+                rank,
+            })
     }
 }

@@ -204,7 +204,8 @@ impl Session {
         offset: Duration,
         results: SearchUpdates,
     ) -> Self {
-        let (tx, rx) = mpsc::channel(4);
+        // Blocks can be as short as 21 ms. Ride out scheduling hiccups.
+        let (tx, rx) = mpsc::channel(16);
         let (player, output) = rodio::Player::new();
         let mut tick = interval(Duration::from_millis(40));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -375,8 +376,8 @@ async fn decode(
                     && row.title == hit.title
             });
             let resolved = match row {
-                Some(row) => sdk.follow(results, row, StartMode::Managed).await?,
-                None => sdk.resolve(&hit, StartMode::Managed).await?,
+                Some(row) => sdk.follow(results, row, StartMode::Managed(offset)).await?,
+                None => sdk.resolve(&hit, StartMode::Managed(offset)).await?,
             };
             let mut playback = match resolved {
                 Resolved::Pcm(playback) => playback,

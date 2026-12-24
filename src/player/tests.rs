@@ -57,7 +57,14 @@ impl Provider for Catalog {
         })
     }
 
+    fn embed(&self, id: &str) -> Option<Embed> {
+        (id == "refused").then(|| Embed::youtube("123456789ab"))
+    }
+
     async fn open(&self, id: &str) -> Result<Box<dyn AudioStream>, ProviderError> {
+        if id == "refused" {
+            return Err(ProviderError::Unavailable);
+        }
         if id == "slow" {
             self.1.store(true, Ordering::SeqCst);
             std::future::pending().await
@@ -250,6 +257,16 @@ async fn paused_queue_transitions_resolve_ranked_widgets_without_starting_them()
     .await;
     assert!(player.state().embed.is_none());
     assert!(audio.by_ref().take(4000).all(|s| s == 0.0));
+    // Every audio source refuses this one. Its official widget steps in.
+    let pcm = search(&player, "local").await;
+    let refused = search(&player, "refused").await;
+    player.play_queue([pcm, refused]);
+    wait(&player, |s| s.status == Status::Playing).await;
+    player.pause();
+    player.seek(Duration::from_millis(200));
+    let state = wait(&player, |s| s.status == Status::Paused && s.embed.is_some()).await;
+    assert_eq!(state.index, Some(1));
+    assert_eq!(state.embed.unwrap().title, "refused");
     player.play(Embed::soundcloud(
         "https://soundcloud.com.example.org/user/track",
     ));

@@ -1,11 +1,40 @@
-use crate::{Framework, Hit, ProviderError, Source, Track};
+use crate::{Capabilities, Entry, Framework, Hit, ProviderError, Source, Track};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::{
     task::{Id, JoinSet},
-    time::timeout,
+    time::{timeout, timeout_at, Instant},
 };
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+
+/// Head start of the regular providers before a fallback joins the search.
+const FALLBACK_AFTER: Duration = Duration::from_millis(800);
+
+/// Fallback providers held back while the regular ones may still match.
+struct Held {
+    entries: Vec<Entry>,
+    query: Arc<str>,
+    page: usize,
+    words: HashSet<String>,
+    playable: HashSet<String>,
+    due: Instant,
+}
+
+impl Held {
+    /// The query names this title in full and nothing the hit does not have.
+    fn matches(&self, hit: &Hit) -> bool {
+        let title = title_key(&hit.title);
+        let known = format!("{} {}", normalize(&hit.artist), normalize(&hit.title));
+        let known: HashSet<_> = known.split(' ').collect();
+        !title.is_empty()
+            && title.split(' ').all(|word| self.words.contains(word))
+            && self.words.iter().all(|word| known.contains(word.as_str()))
+            && hit
+                .sources
+                .iter()
+                .any(|s| self.playable.contains(&s.provider))
+    }
+}
 
 /// One completion per queried provider, including empty batches and failures.
 #[derive(Debug)]
@@ -25,6 +54,7 @@ pub struct Search {
     seen: HashSet<Source>,
     by_isrc: HashMap<String, usize>,
     by_text: HashMap<(String, String), Vec<usize>>,
+    held: Option<Held>,
 }
 
 impl Framework {
@@ -38,19 +68,56 @@ impl Framework {
         let mut search = Search::default();
         let query: Arc<str> = query.trim().into();
         if !query.is_empty() {
-            for entry in &self.entries {
-                let provider = entry.provider.clone();
-                let budget = entry.config.search_timeout;
-                let query = query.clone();
-                let task = search.pending.spawn(async move {
-                    timeout(budget, provider.search_page(&query, page))
-                        .await
-                        .unwrap_or(Err(ProviderError::Timeout))
+            let (held, regular): (Vec<_>, Vec<_>) = self.entries.iter().partition(|e| e.fallback);
+            for entry in regular {
+                search.ask(entry, &query, page);
+            }
+            if !held.is_empty() {
+                search.held = Some(Held {
+                    entries: held.into_iter().cloned().collect(),
+                    page,
+                    words: normalize(&query).split(' ').map(str::to_owned).collect(),
+                    playable: self
+                        .entries
+                        .iter()
+                        .filter(|e| e.provider.capabilities() == Capabilities::FullPlayback)
+                        .map(|e| e.id.clone())
+                        .collect(),
+                    due: Instant::now() + FALLBACK_AFTER,
+                    query,
                 });
-                search.providers.insert(task.id(), entry.id.clone());
             }
         }
         search
+    }
+
+    /// Look one recording up in the fallbacks that have not offered it yet.
+    pub(crate) async fn find_elsewhere(&self, hit: &Hit) -> Vec<Source> {
+        let text = (artist_key(&hit.artist), title_key(&hit.title));
+        if text.0.is_empty() || text.1.is_empty() {
+            return Vec::new();
+        }
+        // Seed the row so that lookups follow the normal matching rules.
+        let mut search = Search::default();
+        search.by_text.insert(text, vec![0]);
+        if let Some(code) = hit.isrc.as_deref().and_then(normalize_isrc) {
+            search.by_isrc.insert(code, 0);
+        }
+        search.seen.extend(hit.sources.iter().cloned());
+        search.hits.push(Hit {
+            sources: Vec::new(),
+            ..hit.clone()
+        });
+        let query: Arc<str> = format!("{} {}", hit.artist, hit.title).trim().into();
+        for entry in self.entries.iter().filter(|e| {
+            e.fallback
+                && e.provider.capabilities() == Capabilities::FullPlayback
+                && hit.sources.iter().all(|s| s.provider != e.id)
+        }) {
+            search.ask(entry, &query, 0);
+        }
+        while search.next().await.is_some() {}
+        search.hits.swap_remove(0).sources
     }
 }
 
@@ -59,8 +126,32 @@ impl Search {
         &self.hits
     }
 
+    fn ask(&mut self, entry: &Entry, query: &Arc<str>, page: usize) {
+        let provider = entry.provider.clone();
+        let budget = entry.config.search_timeout;
+        let query = query.clone();
+        let task = self.pending.spawn(async move {
+            timeout(budget, provider.search_page(&query, page))
+                .await
+                .unwrap_or(Err(ProviderError::Timeout))
+        });
+        self.providers.insert(task.id(), entry.id.clone());
+    }
+
     /// Wait only for the next provider. Returns None after the last completion.
     pub async fn next(&mut self) -> Option<SearchEvent> {
+        while let Some(due) = self.held.as_ref().map(|held| held.due) {
+            if !self.pending.is_empty() {
+                if let Ok(result) = timeout_at(due, self.pending.join_next_with_id()).await {
+                    return Some(self.accept(result?));
+                }
+            }
+            if let Some(held) = self.held.take() {
+                for entry in &held.entries {
+                    self.ask(entry, &held.query, held.page);
+                }
+            }
+        }
         let result = self.pending.join_next_with_id().await?;
         Some(self.accept(result))
     }
@@ -69,7 +160,7 @@ impl Search {
         while let Some(result) = self.pending.try_join_next_with_id() {
             self.accept(result);
         }
-        !self.pending.is_empty()
+        !self.pending.is_empty() || self.held.is_some()
     }
 
     fn accept(
@@ -81,7 +172,7 @@ impl Search {
             Err(error) => (error.id(), Err(ProviderError::TaskFailed)),
         };
         let provider = self.providers.remove(&id).expect("registered search task");
-        let changed = result.map(|tracks| {
+        let changed: Result<Vec<usize>, _> = result.map(|tracks| {
             let mut touched = HashSet::new();
             tracks
                 .into_iter()
@@ -89,6 +180,11 @@ impl Search {
                 .filter(|&row| touched.insert(row))
                 .collect()
         });
+        if let (Some(held), Ok(rows)) = (&self.held, &changed) {
+            if rows.iter().any(|&row| held.matches(&self.hits[row])) {
+                self.held = None;
+            }
+        }
         SearchEvent { provider, changed }
     }
 

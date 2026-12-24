@@ -10,7 +10,14 @@ use embeds::Embeds;
 use output::{Device, Session, Update};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use thiserror::Error;
-use tokio::sync::{mpsc, watch};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
+
+/// Time to find and open the next track, including a slow first source.
+const PRELOAD_AHEAD: Duration = Duration::from_secs(10);
+const REOPEN_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Error)]
 pub enum PlayerError {
@@ -141,7 +148,7 @@ pub struct PlayerState {
     pub source: Option<Source>,
     pub volume: f32,
     pub repeat: Repeat,
-    /// Requested overlap for automatic transitions. Zero disables preloading.
+    /// Requested overlap for automatic transitions. Zero plays them in sequence.
     pub crossfade: Duration,
     /// Outgoing queue index while the current item fades in.
     pub fading_from: Option<usize>,
@@ -203,6 +210,28 @@ impl Player {
     /// Register all four built-in catalogs. Network searches start on demand.
     #[cfg(feature = "online")]
     pub fn online() -> Result<Self, PlayerError> {
+        Self::catalogs()?.player()
+    }
+
+    /// Like [`Player::online`], and fetch songs that no catalog has from
+    /// YouTube. See [`crate::online::YouTube`].
+    #[cfg(feature = "youtube")]
+    pub fn online_with_youtube() -> Result<Self, PlayerError> {
+        let mut sdk = Self::catalogs()?;
+        sdk.register_fallback(
+            crate::online::YouTube::new()?,
+            crate::ProviderConfig {
+                search_timeout: Duration::from_secs(8),
+                start_timeout: Duration::from_secs(20),
+                ..Default::default()
+            },
+        )
+        .expect("the YouTube ID is distinct from the catalogs");
+        sdk.player()
+    }
+
+    #[cfg(feature = "online")]
+    fn catalogs() -> Result<Framework, PlayerError> {
         use crate::online::{Catalog, OnlineProvider};
         let mut sdk = Framework::default();
         for catalog in [
@@ -220,7 +249,7 @@ impl Player {
             )
             .expect("built-in catalogs have distinct IDs and valid timeouts");
         }
-        sdk.player()
+        Ok(sdk)
     }
 
     fn spawn(sdk: Framework, device: Device) -> Result<Self, PlayerError> {
@@ -363,6 +392,8 @@ struct Worker {
     preloaded: Option<(usize, Session)>,
     outgoing: Option<Session>,
     embeds: Embeds,
+    /// Last restart after a lost output device.
+    reopened: Option<Instant>,
 }
 
 impl Worker {
@@ -381,6 +412,7 @@ impl Worker {
             preloaded: None,
             outgoing: None,
             embeds: Embeds::new(host),
+            reopened: None,
         }
     }
 
@@ -421,6 +453,16 @@ impl Worker {
                         self.state.source = source;
                         self.embeds.begin(&self.state);
                     }
+                    // Unplugged headphones or a changed default device. Go on
+                    // with the current default unless that just failed too.
+                    Err(PlayerError::Output(_)) if self.may_reopen() => {
+                        self.reopened = Some(Instant::now());
+                        self.device.release();
+                        if let Some(index) = self.state.index {
+                            let paused = self.state.status == Status::Paused;
+                            self.start(index, self.state.position, paused);
+                        }
+                    }
                     Err(error) => {
                         self.session = None;
                         self.stop_embed();
@@ -438,6 +480,11 @@ impl Worker {
             }
             tx.send_replace(self.state.clone());
         }
+    }
+
+    fn may_reopen(&self) -> bool {
+        self.reopened
+            .is_none_or(|at| at.elapsed() > REOPEN_INTERVAL)
     }
 
     fn handle(&mut self, command: Command) {
@@ -607,11 +654,10 @@ impl Worker {
             self.state.fading_from = None;
         }
         let next = self.successor(true);
-        if self.state.crossfade.is_zero()
-            || self
-                .preloaded
-                .as_ref()
-                .is_some_and(|(i, _)| Some(*i) != next)
+        if self
+            .preloaded
+            .as_ref()
+            .is_some_and(|(i, _)| Some(*i) != next)
         {
             self.preloaded = None;
         }
@@ -623,13 +669,14 @@ impl Worker {
         }
         let overlap = self.state.crossfade.min(duration / 2);
         let left = duration.saturating_sub(self.state.position);
-        if overlap.is_zero() || self.state.status != Status::Playing || left.is_zero() {
+        if self.state.status != Status::Playing || left.is_zero() {
             return;
         }
-        if self.preloaded.is_none() && left <= overlap + Duration::from_secs(3) {
+        if self.preloaded.is_none() && left <= overlap + PRELOAD_AHEAD {
             self.preloaded = Some((next, self.prepare(next, Duration::ZERO)));
         }
-        if left <= overlap
+        if !overlap.is_zero()
+            && left <= overlap
             && self
                 .preloaded
                 .as_ref()

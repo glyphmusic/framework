@@ -1,11 +1,18 @@
 //! Glyph Apps audio engine. Native output uses [PlayerController]. Providers
 //! implementing [crate::Provider::engine_track] also get PCM playback by default.
 //! Only pass trusted paths and authorized URLs to the engine.
-use crate::{async_trait, AudioStream, Capabilities, Framework, PcmChunk, ProviderError, Source};
+use crate::{
+    async_trait, playback::Target, AudioStream, Capabilities, Framework, PcmChunk, ProviderError,
+    Source,
+};
 pub use glyph_audio::*;
 pub use glyph_protocol::{PlaybackSource, ProviderId, Track};
 use std::{collections::VecDeque, path::PathBuf, time::Duration};
-use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::timeout,
+};
 
 /// The original Glyph metadata and playable resource for one SDK source.
 #[derive(Clone)]
@@ -44,7 +51,7 @@ impl EngineTrack {
             PlaybackSource::Preview { url, .. } => (url, None),
             PlaybackSource::Embed { .. } => return Err(ProviderError::Unavailable),
         };
-        Ok(Box::new(Decoded::spawn(move || {
+        Ok(Box::new(Decoded::new(move || {
             pcm::Pcm::open(&url, mime.as_deref(), RATE).map_err(|_| ProviderError::Unavailable)
         })))
     }
@@ -144,28 +151,73 @@ impl Framework {
 }
 
 const RATE: u32 = 48_000;
+type Open = Box<dyn Fn() -> Result<pcm::Pcm, ProviderError> + Send>;
+
+/// Land on exactly this frame. Container seeks may stop at an earlier packet
+/// boundary, so the rest is decoded and dropped.
+fn seek_exact(decoder: &mut pcm::Pcm, frame: u64) -> Result<(), ProviderError> {
+    let seconds = frame as f64 / f64::from(RATE);
+    let landed = decoder.seek(seconds).map_err(ProviderError::Other)?;
+    let mut left = ((seconds - landed) * f64::from(RATE)).round() as usize;
+    let mut scratch = Vec::new();
+    while left > 0 {
+        scratch.clear();
+        let n = decoder.read(&mut scratch, left.min(2048));
+        if n == 0 {
+            break;
+        }
+        left -= n;
+    }
+    Ok(())
+}
+
 pub(crate) struct Decoded {
     rx: mpsc::Receiver<Vec<i16>>,
+    /// Taken by the first read or seek, which decides where decoding starts.
+    ready: Option<(Open, mpsc::Sender<Vec<i16>>)>,
     worker: Option<JoinHandle<Result<(), ProviderError>>>,
 }
 
+fn pump(mut decoder: pcm::Pcm, tx: mpsc::Sender<Vec<i16>>) {
+    while !tx.is_closed() {
+        let mut samples = Vec::with_capacity(4096);
+        if decoder.read(&mut samples, 2048) == 0 || tx.blocking_send(samples).is_err() {
+            break;
+        }
+    }
+}
+
 impl Decoded {
-    fn spawn(open: impl FnOnce() -> Result<pcm::Pcm, ProviderError> + Send + 'static) -> Self {
+    fn new(open: impl Fn() -> Result<pcm::Pcm, ProviderError> + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel(3);
-        let worker = tokio::task::spawn_blocking(move || {
-            let mut decoder = open()?;
-            while !tx.is_closed() {
-                let mut samples = Vec::with_capacity(4096);
-                if decoder.read(&mut samples, 2048) == 0 || tx.blocking_send(samples).is_err() {
-                    break;
-                }
-            }
-            Ok(())
-        });
         Self {
             rx,
-            worker: Some(worker),
+            ready: Some((Box::new(open), tx)),
+            worker: None,
         }
+    }
+
+    fn start(&mut self, target: Option<Target>) -> Option<oneshot::Receiver<u64>> {
+        let (open, tx) = self.ready.take()?;
+        let (done, landed) = oneshot::channel();
+        self.worker = Some(tokio::task::spawn_blocking(move || {
+            let mut decoder = open()?;
+            if let Some(frame) = target.map(|t| t.frame(RATE)) {
+                if seek_exact(&mut decoder, frame).is_ok() {
+                    let _ = done.send(frame);
+                } else {
+                    decoder = open()?;
+                    drop(done);
+                }
+            }
+            pump(decoder, tx);
+            Ok(())
+        }));
+        Some(landed)
+    }
+
+    async fn begin(&mut self, target: Target) -> Option<u64> {
+        self.start(Some(target))?.await.ok()
     }
 
     /// Only explicit file commands reach this path. Resolve to an absolute
@@ -188,33 +240,38 @@ impl Decoded {
                 .duration()
                 .and_then(|d| Duration::try_from_secs_f64(d).ok());
             if !position.is_zero() {
-                let landed = decoder
-                    .seek(position.as_secs_f64())
-                    .map_err(ProviderError::Other)?;
-                // Container seeks may land on an earlier packet boundary.
-                let mut left =
-                    ((position.as_secs_f64() - landed) * f64::from(RATE)).round() as usize;
-                let mut scratch = Vec::new();
-                while left > 0 {
-                    scratch.clear();
-                    let n = decoder.read(&mut scratch, left.min(2048));
-                    if n == 0 {
-                        break;
-                    }
-                    left -= n;
-                }
+                seek_exact(&mut decoder, Target::Time(position).frame(RATE))?;
             }
             Ok((decoder, duration))
         })
         .await
         .map_err(|_| ProviderError::TaskFailed)??;
-        Ok((Self::spawn(move || Ok(decoder)), duration))
+        let (tx, rx) = mpsc::channel(3);
+        let worker = tokio::task::spawn_blocking(move || {
+            pump(decoder, tx);
+            Ok(())
+        });
+        let stream = Self {
+            rx,
+            ready: None,
+            worker: Some(worker),
+        };
+        Ok((stream, duration))
     }
 }
 
 #[async_trait]
 impl AudioStream for Decoded {
+    async fn seek_to_frame(&mut self, frame: u64) -> Result<bool, ProviderError> {
+        Ok(self.begin(Target::Frame(frame)).await.is_some())
+    }
+
+    async fn seek_to(&mut self, position: Duration) -> Result<Option<u64>, ProviderError> {
+        Ok(self.begin(Target::Time(position)).await)
+    }
+
     async fn next_chunk(&mut self) -> Result<Option<PcmChunk>, ProviderError> {
+        self.start(None);
         if let Some(samples) = self.rx.recv().await {
             return Ok(Some(PcmChunk {
                 sample_rate_hz: RATE,

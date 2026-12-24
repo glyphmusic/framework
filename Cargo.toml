@@ -12,7 +12,8 @@ description = "Multi-provider music search, streaming and a UI-ready audio playe
 [features]
 engine = ["dep:glyph-audio", "dep:glyph-protocol", "dep:rodio", "dep:url", "dep:raw-window-handle", "tokio/macros"]
 app = ["engine", "online"]
-online = ["dep:reqwest", "dep:serde_json", "dep:symphonia", "dep:httpdate"]
+online = ["dep:reqwest", "dep:serde_json", "dep:symphonia", "dep:httpdate", "tokio/macros"]
+youtube = ["online", "dep:r-dlp", "symphonia/aac", "symphonia/isomp4", "symphonia/mkv"]
 device = ["online", "dep:cpal"]
 
 [dependencies]
@@ -23,6 +24,7 @@ cpal = { version = "0.18", optional = true }
 rodio = { version = "0.23", default-features = false, features = ["playback"], optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 url = { version = "2", optional = true }
+r-dlp = { git = "https://github.com/glyphmusic/r-dlp", rev = "f2751b633556f036c340861d74b39c375a4fd52d", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
 serde_json = { version = "1", optional = true }
 symphonia = { version = "0.5.5", default-features = false, features = ["ogg", "vorbis", "mp3"], optional = true }
@@ -48,6 +50,10 @@ required-features = ["engine"]
 [[example]]
 name = "live"
 required-features = ["online"]
+
+[[example]]
+name = "youtube"
+required-features = ["youtube"]
 
 [[example]]
 name = "switch"

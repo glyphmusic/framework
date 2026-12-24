@@ -53,6 +53,8 @@ fn render(player: &Player) {
 }
 ```
 
+To also fetch songs that no catalog has, enable the `youtube` feature and create the player with `Player::online_with_youtube()?`. See [Songs from YouTube](#songs-from-youtube).
+
 Read `state()` on each render or use `subscribe()` for a Tokio watch receiver. Commands return immediately. The next snapshot reflects the change. Search results arrive incrementally, with `search.pending` and per-provider `search.errors`. A new search cancels the last query. Playing an early hit keeps listening for matching backups from that search until it finishes or is replaced. The UI can keep displaying results while music plays.
 
 | UI action | Player call |
@@ -67,7 +69,7 @@ Read `state()` on each render or use `subscribe()` for a Tokio watch receiver. C
 | Play an official widget | `player.play(Embed::youtube(video_id))` or `player.play(Embed::soundcloud(track_url))` |
 | Stop and clear the queue | `player.stop()` |
 
-Use `state.queue`, `index`, `duration`, `volume`, `source` and the 32 values in `spectrum` for the player view. Position follows frames consumed by the mixer. Hardware latency is additional. Files use the filename as the title and seek through the Glyph decoder. Provider streams reopen and decode up to the requested position, which can take time and bandwidth. A failed track remains selected with `Status::Failed` and `state.error`. Call `resume()` to retry or `next()` to skip. Dropping the last handle stops playback.
+Use `state.queue`, `index`, `duration`, `volume`, `source` and the 32 values in `spectrum` for the player view. Position follows frames consumed by the mixer. Hardware latency is additional. Files use the filename as the title and seek through the Glyph decoder. Built-in catalogs and YouTube jump to the requested position with HTTP ranges. MP3 files are still downloaded up to that point. Custom streams without `AudioStream::seek_to` reopen and decode up to it. The next track is prepared ten seconds before the current one ends. If the output device disappears, playback continues on the default device. A failed track remains selected with `Status::Failed` and `state.error`. Call `resume()` to retry or `next()` to skip. Dropping the last handle stops playback.
 
 The [player example](examples/player.rs) plays local files and optional widgets in order without an app runtime.
 
@@ -82,9 +84,31 @@ cargo run --locked --features engine --example player -- first.wav second.mp3 --
 | `engine` | `Player`, local playback, custom catalogs, Glyph decoding, EQ, spectrum and the native controller |
 | `online` | Four catalog adapters, HTTPS streaming and PCM decoding |
 | `app` | `engine` and `online` together, including `Player::online()` |
+| `youtube` | `online` plus the YouTube provider. Add it to `app` for `Player::online_with_youtube()` |
 | `device` | `online` and short audio diagnostics for the live examples |
 
 The managed player sends PCM through Glyph's equalizer and analyzer to the default output. Use the native controller below for manual gapless preloading, output selection and native effects. The [platform requirements](#glyph-audio-engine) apply to both players. Supply authorized local files and observe each catalog's credit and license requirements.
+
+## Songs from YouTube
+
+`online::YouTube` finds songs through YouTube Music's search and resolves their audio with [r-dlp](https://github.com/glyphmusic/r-dlp). It needs no account, API key or external program and saves no media file. The feature is separate from `app`, so nothing contacts YouTube unless you enable and register it.
+
+```toml
+glyph-framework = { git = "https://github.com/glyphmusic/framework", branch = "main", features = ["app", "youtube"] }
+```
+
+`Player::online_with_youtube()?` registers it as a fallback. For your own provider list, choose one of these.
+
+* `sdk.register_fallback(YouTube::new()?, config)?` fetches only what is missing. A search asks YouTube only while no playable hit has the full title from the query, once the catalogs have finished or taken 800 ms. If every known source of a hit fails to start, the same recording is looked up there too. This also works for a `Hit` from your own library with an empty `sources` list.
+* `sdk.register(YouTube::new()?, config)?` searches YouTube every time.
+
+`register_fallback` accepts any provider. Fallbacks always rank behind regular providers. YouTube gives some anonymous sessions only the first megabyte of each song. The provider checks this before playback and reports the source as failed. If direct audio is unavailable, the managed player shows the official YouTube widget instead, without crossfade, equalizer or spectrum. PCM callers get a `StartError`. The provider has no native URL for `PlayerController`, live streams are left out and only the first search page has results. YouTube can change its private endpoints at any time. You are responsible for the rights to the music and for following YouTube's terms.
+
+The [YouTube example](examples/youtube.rs) searches, decodes one minute and checks that a direct jump lands on exactly the same samples.
+
+```sh
+cargo run --locked --features youtube --example youtube -- "artist title"
+```
 
 ## Crossfade and embeds
 
@@ -105,7 +129,7 @@ fn start_mix(player: &Player, video_id: &str, track_url: &str) {
 }
 ```
 
-Crossfade defaults to off. While a PCM track with a known duration plays, Glyph prepares one successor shortly before the overlap. The gain ramps follow the incoming audio frames. Pause, resume and volume apply to both songs. `state.index` switches to the incoming song and `state.fading_from` identifies the outgoing song during the overlap. The maximum is 20 seconds, shortened for short songs or late starts. Set `Duration::ZERO` to disable future overlaps. An unknown end time or a successor that is still loading gives a sequential transition.
+Crossfade defaults to off. While a PCM track with a known duration plays, Glyph prepares one successor ten seconds before the overlap. The gain ramps follow the incoming audio frames. Pause, resume and volume apply to both songs. `state.index` switches to the incoming song and `state.fading_from` identifies the outgoing song during the overlap. The maximum is 20 seconds, shortened for short songs or late starts. Set `Duration::ZERO` to disable future overlaps. An unknown end time or a successor that is still loading gives a sequential transition.
 
 For one widget, call `player.play_embed(ProviderId::YouTube, video_id)` with `ProviderId` from `glyph_framework::engine`. You can also use `player.enqueue(Embed::soundcloud(track_url).with_metadata(title, artist))`. YouTube accepts video IDs and HTTPS links. SoundCloud accepts numeric track IDs and HTTPS links. Registered full-playback providers can supply `PlaybackSource::Embed` from `engine_track` in the same ranked search as other recordings. Built-in searches keep their existing catalogs.
 
@@ -265,7 +289,7 @@ Call `sdk.set_priority("commons-mp3", 1)` to change the order for future starts.
 
 - **Search.** Use a Tokio runtime with timers enabled. Every provider runs as a separate task. Each produces one completion, including an empty batch, error or timeout. Update the indicated row indices in place. Indices stay valid for this search only. Dropping the search cancels unfinished tasks. Blank queries do no work.
 - **Matching.** Repeated provider and track ID pairs are ignored. Equal, well-formed ISRCs match first. Otherwise the primary artist and title must normalize to the same nonempty keys. Guest credits, common remaster suffixes and bracketed presentation labels are ignored. Live, remix, acoustic and speed variants stay distinct. Normalization uses Unicode decomposition and lowercase, removes combining marks and apostrophes, folds ß to ss and collapses punctuation and whitespace. Version words such as “live” remain significant. Conflicting ISRCs block a text match. Known durations must be within 3 seconds of the row's first known duration. Missing durations allow a text match. First-seen display text stays fixed. Missing metadata and similar names can still cause ambiguous matches.
-- **Playback.** Lower priority numbers win. Ties follow registration order. Each provider's IDs are tried in arrival order under one shared startup deadline. Errors, timeouts, premature EOF or malformed PCM cause fallback. `Playback.failed_attempts` and `StartError.attempts` retain the ordered failures. A successful start buffers the first complete PCM block and returns it exactly once.
+- **Playback.** Lower priority numbers win. Ties follow registration order. If a provider has not delivered audio after 2.5 seconds, the next one starts alongside and the first to deliver wins. A dropped download resumes where it stopped. Without another source, a broken stream is opened again at the same frame. Each provider's IDs are tried in arrival order under one shared startup deadline. Errors, timeouts, premature EOF or malformed PCM cause fallback. `Playback.failed_attempts` and `StartError.attempts` retain the ordered failures. A successful start buffers the first complete PCM block and returns it exactly once.
 - **Limits.** Adapters must use cancellable async operations. A blocking call can prevent timers from running. Recovery requires matching sample rate and channel count. Frame alignment assumes the same recording and time origin. The SDK cannot correct edits, different lead-in silence or codec padding. Audio device checks measure the output callback. They cannot measure the time when sound reaches a listener.
 
 ## Reference

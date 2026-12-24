@@ -1,6 +1,6 @@
 use super::{json_response, ARCHIVE_LIMIT};
 use crate::{ProviderError, Track};
-use reqwest::{redirect::Policy, Client, Response, Url};
+use reqwest::{redirect::Policy, Client, Url};
 use serde_json::Value;
 
 const BY: &str = "https://creativecommons.org/licenses/by/4.0/";
@@ -134,10 +134,7 @@ fn original(doc: &Value) -> Option<&str> {
     Some(name)
 }
 
-pub(super) async fn open_archive(
-    client: &Client,
-    metadata: Url,
-) -> Result<Response, ProviderError> {
+pub(super) async fn archive_file(client: &Client, metadata: Url) -> Result<Url, ProviderError> {
     let doc = json_response(ARCHIVE_LIMIT.send(client.get(metadata.clone())).await?).await?;
     let name = original(&doc).ok_or(ProviderError::Unavailable)?;
     let id = metadata
@@ -149,7 +146,7 @@ pub(super) async fn open_archive(
     }
     let mut url = Url::parse("https://archive.org/download").unwrap();
     url.path_segments_mut().unwrap().push(id).push(name);
-    ARCHIVE_LIMIT.send(client.get(url)).await
+    Ok(url)
 }
 
 #[cfg(test)]

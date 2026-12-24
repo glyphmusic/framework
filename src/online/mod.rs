@@ -2,6 +2,8 @@
 //! Only the URLs of recently returned, license-filtered results can be opened.
 mod independent;
 mod stream;
+#[cfg(feature = "youtube")]
+mod youtube;
 
 use crate::{async_trait, AudioStream, Provider, ProviderError, Track};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
@@ -11,6 +13,8 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant, SystemTime},
 };
+#[cfg(feature = "youtube")]
+pub use youtube::YouTube;
 
 const COMMONS: &str = "https://commons.wikimedia.org/w/api.php";
 const OPENVERSE: &str = "https://api.openverse.org/v1/audio/";
@@ -41,7 +45,16 @@ impl Backoff {
         if !remaining.is_zero() {
             return Err(ProviderError::RetryAfter(remaining));
         }
-        let response = request.send().await.map_err(transport)?;
+        let retry = request.try_clone();
+        let response = match (request.send().await, retry) {
+            // Nothing reached the server. One dropped connection is common.
+            (Err(error), Some(retry)) if error.is_connect() => {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                retry.send().await
+            }
+            (result, _) => result,
+        }
+        .map_err(transport)?;
         if matches!(
             response.status(),
             StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
@@ -64,6 +77,12 @@ impl Backoff {
             let wait = delay.max(previous);
             *gate = Some((Instant::now(), wait));
             return Err(ProviderError::RetryAfter(wait));
+        }
+        if matches!(
+            response.status(),
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE
+        ) {
+            return Err(ProviderError::Unavailable);
         }
         if !response.status().is_success() {
             return Err(ProviderError::Other(format!("HTTP {}", response.status())));
@@ -245,12 +264,25 @@ impl Provider for OnlineProvider {
             .find(|(id, _)| id == track_id)
             .map(|(_, url)| url.clone())
             .ok_or(ProviderError::Unavailable)?;
-        let response = match self.catalog {
-            Catalog::InternetArchive => independent::open_archive(&self.client, url).await?,
-            Catalog::Incompetech => INCOMPETECH_LIMIT.send(self.client.get(url)).await?,
-            _ => MEDIA_LIMIT.send(self.client.get(url)).await?,
+        let (url, limit) = match self.catalog {
+            Catalog::InternetArchive => (
+                independent::archive_file(&self.client, url).await?,
+                &ARCHIVE_LIMIT,
+            ),
+            Catalog::Incompetech => (url, &INCOMPETECH_LIMIT),
+            _ => (url, &MEDIA_LIMIT),
         };
-        Ok(stream::decode(response))
+        let mut remote = stream::Remote {
+            client: self.client.clone(),
+            url,
+            agent: None,
+            window: None,
+            limit,
+        };
+        let first = remote.request(0).await?;
+        // Later ranges go straight to the host behind a redirect.
+        remote.url = first.url().clone();
+        Ok(stream::decode(remote, first))
     }
 }
 

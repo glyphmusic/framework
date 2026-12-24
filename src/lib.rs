@@ -104,6 +104,17 @@ pub trait Provider: Send + Sync {
         Err(ProviderError::Unavailable)
     }
 
+    /// Official widget for this ID. The managed player shows it only after
+    /// every audio source of a recording has failed.
+    #[cfg(feature = "engine")]
+    fn embed(&self, _track_id: &str) -> Option<Embed> {
+        None
+    }
+
+    /// A stream opened from this ID failed. Drop cached links so that the next
+    /// open resolves the ID again.
+    fn stream_failed(&self, _track_id: &str) {}
+
     async fn open(&self, _track_id: &str) -> Result<Box<dyn AudioStream>, ProviderError> {
         #[cfg(feature = "engine")]
         {
@@ -150,6 +161,7 @@ struct Entry {
     id: String,
     provider: Arc<dyn Provider>,
     config: ProviderConfig,
+    fallback: bool,
 }
 
 #[derive(Default, Clone)]
@@ -172,14 +184,41 @@ impl Framework {
             return false;
         };
         entry.config.priority = priority;
-        self.entries.sort_by_key(|e| (e.config.priority, e.order));
+        self.sort();
         true
+    }
+
+    /// Fallbacks rank behind every regular provider, whatever their priority.
+    fn sort(&mut self) {
+        self.entries
+            .sort_by_key(|e| (e.fallback, e.config.priority, e.order));
     }
 
     pub fn register(
         &mut self,
         provider: impl Provider + 'static,
         config: ProviderConfig,
+    ) -> Result<(), RegistrationError> {
+        self.add(provider, config, false)
+    }
+
+    /// Register a provider for songs the regular providers do not have. A
+    /// search asks it only while no playable hit matches the query, once the
+    /// others have finished or taken 800 ms. Playback also looks a recording
+    /// up here after all of its known sources failed to start.
+    pub fn register_fallback(
+        &mut self,
+        provider: impl Provider + 'static,
+        config: ProviderConfig,
+    ) -> Result<(), RegistrationError> {
+        self.add(provider, config, true)
+    }
+
+    fn add(
+        &mut self,
+        provider: impl Provider + 'static,
+        config: ProviderConfig,
+        fallback: bool,
     ) -> Result<(), RegistrationError> {
         let id = provider.id().trim().to_owned();
         if id.is_empty() || self.entries.iter().any(|entry| entry.id == id) {
@@ -193,8 +232,9 @@ impl Framework {
             id,
             provider: Arc::new(provider),
             config,
+            fallback,
         });
-        self.entries.sort_by_key(|entry| entry.config.priority);
+        self.sort();
         Ok(())
     }
 }

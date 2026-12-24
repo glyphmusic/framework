@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+* Fetch songs that no catalog has from YouTube with the optional `youtube` feature and `Player::online_with_youtube()`. The official widget steps in if direct audio is unavailable.
+* Register any provider as a fallback with `Framework::register_fallback`. It is asked only for missing songs and after every known source of a recording failed.
+* Jump within catalog songs through HTTP ranges instead of decoding everything before the position again. Custom streams can implement `AudioStream::seek_to`.
+* Start the next source alongside one that takes longer than 2.5 seconds, and prepare the next track ten seconds early even without a crossfade.
+* Resume dropped downloads, reopen a broken stream when there is no other source, skip damaged packets and continue on the default output after a device is lost.
+
 ## 0.3.0 (2026-12-15)
 
 * Build a music app with one background `Player`. Play local files, manage a queue and control repeat, seek and volume without setting up an async runtime or audio callback.
