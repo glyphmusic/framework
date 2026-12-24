@@ -744,19 +744,18 @@ impl Framework {
         mut attempts: Vec<AttemptFailure>,
         mode: StartMode,
     ) -> Result<Resolved<Playback>, StartError> {
-        let found = self.find_elsewhere(hit).await;
-        if !found.is_empty() {
-            match self
-                .start_candidates(&found, hit.duration_ms, started, attempts, mode)
-                .await
-            {
-                Err(failure) => attempts = failure.attempts,
-                started => return started,
-            }
+        let mut search = self.find_elsewhere(hit);
+        match self
+            .try_results(&mut search, 0, started, attempts, mode)
+            .await
+        {
+            Err(failure) => attempts = failure.attempts,
+            started => return started,
         }
         #[cfg(feature = "engine")]
         if matches!(mode, StartMode::Managed(_)) {
-            for candidate in self.ranked(&hit.sources).chain(self.ranked(&found)) {
+            let found = search.hits().first().map_or(&[][..], |row| &row.sources);
+            for candidate in self.ranked(&hit.sources).chain(self.ranked(found)) {
                 let widget = candidate
                     .provider
                     .embed(&candidate.source.track_id)
@@ -790,7 +789,28 @@ impl Framework {
         mode: StartMode,
     ) -> Result<Resolved<Playback>, StartError> {
         let started = Instant::now();
-        let mut attempts = Vec::new();
+        let failure = match self
+            .try_results(search, row, started, Vec::new(), mode)
+            .await
+        {
+            Err(failure) => failure,
+            started => return started,
+        };
+        match search.hits().get(row).cloned() {
+            Some(hit) => self.rescue(&hit, started, failure.attempts, mode).await,
+            None => Err(failure),
+        }
+    }
+
+    /// Start as soon as a source is known. Wait for more only if it fails.
+    async fn try_results(
+        &self,
+        search: &mut impl Results,
+        row: usize,
+        started: Instant,
+        mut attempts: Vec<AttemptFailure>,
+        mode: StartMode,
+    ) -> Result<Resolved<Playback>, StartError> {
         let mut tried = 0;
         loop {
             let Some(hit) = search.hits().get(row) else {
@@ -808,8 +828,7 @@ impl Framework {
                 }
             }
             if !search.advance().await {
-                let hit = search.hits()[row].clone();
-                return self.rescue(&hit, started, attempts, mode).await;
+                return Err(StartError { attempts });
             }
         }
     }

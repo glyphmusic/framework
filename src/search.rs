@@ -91,11 +91,13 @@ impl Framework {
         search
     }
 
-    /// Look one recording up in the fallbacks that have not offered it yet.
-    pub(crate) async fn find_elsewhere(&self, hit: &Hit) -> Vec<Source> {
+    /// Look one recording up in the fallbacks that have not offered it yet. A
+    /// song known only by name is looked up with every provider. New sources
+    /// appear in row zero.
+    pub(crate) fn find_elsewhere(&self, hit: &Hit) -> Search {
         let text = (artist_key(&hit.artist), title_key(&hit.title));
         if text.0.is_empty() || text.1.is_empty() {
-            return Vec::new();
+            return Search::default();
         }
         // Seed the row so that lookups follow the normal matching rules.
         let mut search = Search::default();
@@ -110,14 +112,13 @@ impl Framework {
         });
         let query: Arc<str> = format!("{} {}", hit.artist, hit.title).trim().into();
         for entry in self.entries.iter().filter(|e| {
-            e.fallback
+            (e.fallback || hit.sources.is_empty())
                 && e.provider.capabilities() == Capabilities::FullPlayback
                 && hit.sources.iter().all(|s| s.provider != e.id)
         }) {
             search.ask(entry, &query, 0);
         }
-        while search.next().await.is_some() {}
-        search.hits.swap_remove(0).sources
+        search
     }
 }
 
@@ -355,7 +356,7 @@ fn is_variant(key: &str) -> bool {
     .any(|word| padded.contains(&format!(" {word} ")))
 }
 
-fn normalize(text: &str) -> String {
+pub(crate) fn normalize(text: &str) -> String {
     let mut key = String::new();
     let mut space = false;
     for c in text.nfkd().flat_map(char::to_lowercase) {

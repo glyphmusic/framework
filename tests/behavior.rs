@@ -481,3 +481,82 @@ async fn slow_preferred_source_is_overtaken_but_stays_a_backup() {
     assert_eq!(playback.failed_attempts[0].source.provider, "quick");
     assert_eq!(playback.failed_attempts[1].source.provider, "slow");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_song_known_only_by_name_plays_from_the_first_matching_provider() {
+    let mut sdk = Framework::default();
+    // Finds the song, but cannot play it.
+    let any_query = |stub| Counted(stub, std::sync::Arc::default());
+    sdk.register(any_query(stub("reject", 1)), config(1))
+        .unwrap();
+    sdk.register(any_query(stub("catalog", 10)), config(2))
+        .unwrap();
+    sdk.register_fallback(any_query(stub("fallback", 50)), config(3))
+        .unwrap();
+    let hit = glyph_framework::Hit::song("Nörth", "It's Quiet");
+    let playback = sdk.start(&hit).await.unwrap();
+    assert_eq!(playback.source.provider, "catalog");
+    assert_eq!(playback.failed_attempts[0].source.provider, "reject");
+    let other = glyph_framework::Hit::song("Nörth", "Another");
+    assert!(sdk.start(&other).await.is_err());
+}
+
+struct Info(&'static str, Vec<(&'static str, u64)>, Option<&'static str>);
+
+#[async_trait]
+impl glyph_framework::InfoProvider for Info {
+    fn id(&self) -> &str {
+        self.0
+    }
+    async fn search_artists(&self, _: &str) -> Result<Vec<glyph_framework::Artist>, ProviderError> {
+        let rows = self.1.iter().map(|&(name, fans)| glyph_framework::Artist {
+            provider: self.0.into(),
+            id: fans.to_string(),
+            name: name.into(),
+            fans: Some(fans),
+            ..Default::default()
+        });
+        Ok(rows.collect())
+    }
+    async fn artist_page(
+        &self,
+        artist: &glyph_framework::Artist,
+    ) -> Result<Option<glyph_framework::ArtistPage>, ProviderError> {
+        Ok(Some(glyph_framework::ArtistPage {
+            artist: artist.clone(),
+            ..Default::default()
+        }))
+    }
+    async fn covers(
+        &self,
+        _: &glyph_framework::Hit,
+    ) -> Result<Vec<glyph_framework::Cover>, ProviderError> {
+        let url = self.2.ok_or(ProviderError::Unavailable)?;
+        Ok(vec![glyph_framework::Cover {
+            url: url.into(),
+            ..Default::default()
+        }])
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn artists_match_by_exact_name_and_covers_prefer_artwork_over_video_stills() {
+    let mut sdk = Framework::default();
+    sdk.register_info(Info("down", vec![], None));
+    let artists = vec![("Nörth", 5), ("NORTH", 70), ("North Star", 900)];
+    sdk.register_info(Info("info", artists, Some("https://example.org/cover.jpg")));
+    let page = sdk.artist("north").await.unwrap().unwrap();
+    assert_eq!(page.artist.id, "70");
+    assert!(sdk.artist("Nort").await.unwrap().is_none());
+
+    let still = "https://i.ytimg.com/vi/123456789ab/hqdefault.jpg";
+    let mut hit = glyph_framework::Hit::song("Nörth", "Song");
+    hit.cover_url = Some(still.into());
+    let cover = sdk.cover(&hit).await.unwrap().unwrap();
+    assert_eq!(cover.url, "https://example.org/cover.jpg");
+    let mut offline = Framework::default();
+    offline.register_info(Info("down", vec![], None));
+    assert_eq!(offline.cover(&hit).await.unwrap().unwrap().url, still);
+    hit.cover_url = None;
+    assert!(offline.cover(&hit).await.is_err());
+}

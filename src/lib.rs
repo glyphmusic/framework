@@ -7,6 +7,7 @@
 
 #[cfg(feature = "engine")]
 pub mod engine;
+mod info;
 mod lyrics;
 #[cfg(feature = "online")]
 pub mod online;
@@ -18,12 +19,15 @@ mod search;
 use std::{sync::Arc, time::Duration};
 
 pub use async_trait::async_trait;
+pub use info::{
+    image_url, Album, AlbumKind, Artist, ArtistPage, Biography, Cover, ImageSize, InfoProvider,
+};
 pub use lyrics::{LyricLine, Lyrics, LyricsProvider};
 pub use playback::{AttemptFailure, AudioStream, PcmChunk, Playback, SourceSwitch, StartError};
 #[cfg(feature = "engine")]
 pub use player::{
-    Embed, LyricsState, Player, PlayerBuilder, PlayerError, PlayerState, Preload, QueueItem,
-    Repeat, SearchState, Status,
+    Embed, Lookup, LyricsState, Player, PlayerBuilder, PlayerError, PlayerState, Preload,
+    QueueItem, Repeat, SearchState, Status,
 };
 pub use search::{Search, SearchEvent};
 use thiserror::Error;
@@ -70,8 +74,8 @@ pub struct Hit {
 }
 
 impl Hit {
-    /// A song known only by name, such as from a playlist or library. Fallback
-    /// providers find its audio on playback.
+    /// A song known only by name, such as from a playlist or library. Its audio
+    /// is looked up with all providers on playback.
     pub fn song(artist: impl Into<String>, title: impl Into<String>) -> Self {
         Self {
             title: title.into(),
@@ -194,6 +198,7 @@ struct Entry {
 pub struct Framework {
     entries: Vec<Entry>,
     lyrics: Vec<Arc<dyn LyricsProvider>>,
+    info: Vec<Arc<dyn InfoProvider>>,
 }
 
 impl Framework {

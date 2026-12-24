@@ -6,7 +6,11 @@
 * Show lyrics with `player.set_lyrics(true)`. Synced lines come from LRCLIB or a `.lrc` file, plain text from YouTube Music. `state.lyric_line()` is the line sung right now.
 * Choose when the next track is loaded with `player.set_preload`, and open any song in advance with `player.prepare`.
 * Edit the queue with `play_next`, `move_item`, `remove` and `shuffle` while music plays.
-* Read `cover_url` and `album` on tracks and hits. Play a song known only by name with `Hit::song`.
+* Find artists and albums with `player.find_artists` and `player.find_albums`. An artist page has the image, fans, top songs, albums, related artists and a biography.
+* Play whole albums and artist songs. A song known only by name, such as `Hit::song(artist, title)`, is looked up with every provider.
+* Show covers with `state.cover_url`, find missing ones with `.covers()`, list choices with `player.find_covers` and change the size with `image_url`.
+* Run any request from a UI without an async runtime through `Lookup`.
+* Read `cover_url` and `album` on tracks and hits.
 * **Changed for custom providers.** `Track` and `Hit` have two new fields. Add `..Default::default()` where you build them.
 * Fetch songs that no catalog has from YouTube with the optional `youtube` feature and `Player::online_with_youtube()`. The official widget steps in if direct audio is unavailable.
 * Register any provider as a fallback with `Framework::register_fallback`. It is asked only for missing songs and after every known source of a recording failed.

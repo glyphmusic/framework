@@ -1,12 +1,14 @@
 //! Opt-in, anonymous catalogs. See each adapter for licensing and attribution.
 //! Only the URLs of recently returned, license-filtered results can be opened.
 mod independent;
+mod info;
 mod lrclib;
 mod stream;
 #[cfg(feature = "youtube")]
 mod youtube;
 
 use crate::{async_trait, AudioStream, Provider, ProviderError, Track};
+pub use info::{Deezer, ITunes, MusicBrainz, Wikipedia};
 pub use lrclib::LrcLib;
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
 use serde_json::Value;
@@ -40,6 +42,11 @@ impl Backoff {
             .map_or(Duration::ZERO, |(start, wait)| {
                 wait.saturating_sub(start.elapsed())
             })
+    }
+
+    /// Leave a struggling service alone for a while.
+    fn pause(&self, wait: Duration) {
+        *self.0.lock().unwrap() = Some((Instant::now(), wait));
     }
 
     async fn send(&self, request: RequestBuilder) -> Result<Response, ProviderError> {
@@ -208,7 +215,7 @@ impl OnlineProvider {
     }
 }
 
-async fn json_response(mut response: Response) -> Result<Value, ProviderError> {
+async fn json_body(mut response: Response) -> Result<Value, ProviderError> {
     let mut json = Vec::new();
     while let Some(bytes) = response.chunk().await.map_err(transport)? {
         if bytes.len() > MAX_JSON - json.len() {
@@ -216,8 +223,11 @@ async fn json_response(mut response: Response) -> Result<Value, ProviderError> {
         }
         json.extend_from_slice(&bytes);
     }
-    let doc: Value = serde_json::from_slice(&json)
-        .map_err(|_| ProviderError::Other("invalid catalog JSON".into()))?;
+    serde_json::from_slice(&json).map_err(|_| ProviderError::Other("invalid catalog JSON".into()))
+}
+
+async fn json_response(response: Response) -> Result<Value, ProviderError> {
+    let doc = json_body(response).await?;
     if let Some(error) = doc.get("error") {
         let code = error["code"].as_str().unwrap_or("unknown");
         let info = error["info"].as_str().unwrap_or("catalog rejected query");

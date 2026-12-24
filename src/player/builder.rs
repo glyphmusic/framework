@@ -24,6 +24,10 @@ pub struct PlayerBuilder {
     state: PlayerState,
     #[cfg(feature = "online")]
     online: bool,
+    #[cfg(feature = "online")]
+    app_name: Option<String>,
+    #[cfg(feature = "online")]
+    language: Option<String>,
     #[cfg(feature = "youtube")]
     youtube: bool,
 }
@@ -35,7 +39,8 @@ impl PlayerBuilder {
         self
     }
 
-    /// Add the four built-in catalogs and LRCLIB for lyrics.
+    /// Add the four built-in catalogs, LRCLIB for lyrics, and Deezer, iTunes,
+    /// MusicBrainz and Wikipedia for artists, albums and covers.
     #[cfg(feature = "online")]
     pub fn online(mut self) -> Self {
         self.online = true;
@@ -47,6 +52,27 @@ impl PlayerBuilder {
     #[cfg(feature = "youtube")]
     pub fn youtube(mut self) -> Self {
         self.youtube = true;
+        self
+    }
+
+    /// How your app introduces itself to LRCLIB, MusicBrainz and Wikipedia,
+    /// such as `MyApp/1.0 (contact address)`. Used with `online`.
+    #[cfg(feature = "online")]
+    pub fn app_name(mut self, name: impl Into<String>) -> Self {
+        self.app_name = Some(name.into());
+        self
+    }
+
+    /// Language of artist biographies, such as `de`. English fills the gaps.
+    #[cfg(feature = "online")]
+    pub fn language(mut self, code: impl Into<String>) -> Self {
+        self.language = Some(code.into());
+        self
+    }
+
+    /// Find missing covers of played tracks for [`PlayerState::cover_url`].
+    pub fn covers(mut self) -> Self {
+        self.state.find_covers = true;
         self
     }
 
@@ -84,7 +110,9 @@ impl PlayerBuilder {
         let mut sdk = self.sdk;
         #[cfg(feature = "online")]
         if self.online {
-            use crate::online::{Catalog, LrcLib, OnlineProvider};
+            use crate::online::{
+                Catalog, Deezer, ITunes, LrcLib, MusicBrainz, OnlineProvider, Wikipedia,
+            };
             for catalog in [
                 Catalog::Incompetech,
                 Catalog::Commons,
@@ -99,7 +127,13 @@ impl PlayerBuilder {
                     },
                 )?;
             }
-            sdk.register_lyrics(LrcLib::new()?);
+            let agent = self.app_name.as_deref().unwrap_or("rust-music-player");
+            let language = self.language.as_deref().unwrap_or("en");
+            sdk.register_lyrics(LrcLib::with_user_agent(agent)?);
+            sdk.register_info(Deezer::new()?);
+            sdk.register_info(ITunes::new()?);
+            sdk.register_info(MusicBrainz::with_user_agent(agent)?);
+            sdk.register_info(Wikipedia::with_user_agent(language, agent)?);
         }
         #[cfg(feature = "youtube")]
         if self.youtube {

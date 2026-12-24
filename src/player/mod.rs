@@ -1,6 +1,8 @@
 //! Background search and playback for synchronous and asynchronous UIs.
 mod builder;
+mod covers;
 mod embeds;
+mod lookup;
 mod lyrics;
 mod output;
 #[cfg(test)]
@@ -10,11 +12,13 @@ use crate::{
     Framework, Hit, LyricLine, Lyrics, ProviderError, RegistrationError, Search, Source, StartError,
 };
 pub use builder::PlayerBuilder;
+use covers::CoverLoader;
 pub use embeds::Embed;
 use embeds::Embeds;
+pub use lookup::Lookup;
 use lyrics::LyricsLoader;
 use output::{Device, Session, Update};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 use thiserror::Error;
 use tokio::{
     sync::{mpsc, watch},
@@ -196,6 +200,10 @@ pub struct PlayerState {
     /// Queue index that is opened and buffered, ready to start at once.
     pub next_ready: Option<usize>,
     pub lyrics: LyricsState,
+    /// Cover of the current track. See [`crate::image_url`] for other sizes.
+    pub cover_url: Option<String>,
+    /// Whether missing covers are looked up.
+    pub find_covers: bool,
     /// Outgoing queue index while the current item fades in.
     pub fading_from: Option<usize>,
     /// The official widget currently in use, including embeds resolved from a hit.
@@ -234,6 +242,8 @@ impl Default for PlayerState {
             preload: Preload::default(),
             next_ready: None,
             lyrics: LyricsState::Off,
+            cover_url: None,
+            find_covers: false,
             fading_from: None,
             embed: None,
             spectrum: [0.0; crate::engine::SPECTRUM_BANDS],
@@ -431,11 +441,19 @@ impl Player {
         self.send(Command::Lyrics(enabled));
     }
 
+    /// Look up a cover for every played track that has none or only a video
+    /// still. Sends its name to the registered metadata services.
+    pub fn set_find_covers(&self, enabled: bool) {
+        self.send(Command::Covers(enabled));
+    }
+
     /// Stop and clear the queue. Search results and preferences stay available.
     pub fn stop(&self) {
         self.send(Command::Replace(Vec::new()));
     }
 }
+
+type Job = Box<dyn FnOnce(Framework) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
 enum Command {
     Search(String),
@@ -451,6 +469,8 @@ enum Command {
     Crossfade(Duration),
     Preload(Preload),
     Lyrics(bool),
+    Covers(bool),
+    Run(Job),
     Insert(QueueItem),
     Remove(usize),
     Move(usize, usize),
@@ -470,6 +490,7 @@ struct Worker {
     /// Opened on request, not necessarily part of the queue.
     prepared: Option<(QueueItem, Session, Instant)>,
     lyrics: LyricsLoader,
+    covers: CoverLoader,
     embeds: Embeds,
     /// Last restart after a lost output device.
     reopened: Option<Instant>,
@@ -493,6 +514,7 @@ impl Worker {
             outgoing: None,
             prepared: None,
             lyrics: LyricsLoader::default(),
+            covers: CoverLoader::default(),
             embeds: Embeds::new(host),
             reopened: None,
         }
@@ -525,6 +547,7 @@ impl Worker {
                         self.state.lyrics = lyrics;
                     }
                 }
+                true = self.covers.finished(), if self.covers.is_busy() => self.show_cover(),
                 result = async {
                     if let Some(session) = self.session.as_mut() {
                         session.update(&mut self.device, &mut self.state).await
@@ -602,6 +625,7 @@ impl Worker {
                         LyricsState::Off => LyricsState::Off,
                         _ => LyricsState::Missing,
                     },
+                    find_covers: self.state.find_covers,
                     volume: self.state.volume,
                     queue: Arc::new(items),
                     ..Default::default()
@@ -685,6 +709,13 @@ impl Worker {
                     LyricsState::Off
                 };
                 self.show_lyrics();
+            }
+            Command::Covers(enabled) => {
+                self.state.find_covers = enabled;
+                self.show_cover();
+            }
+            Command::Run(job) => {
+                tokio::spawn(job(self.sdk.clone()));
             }
             Command::Insert(item) => match self.state.index {
                 Some(index) if self.state.status != Status::Ended => {
@@ -783,6 +814,16 @@ impl Worker {
         self.state.lyrics != LyricsState::Off
     }
 
+    fn show_cover(&mut self) {
+        self.state.cover_url = match self.state.current() {
+            Some(QueueItem::Track(hit)) if self.state.find_covers => {
+                self.covers.get(&self.sdk, hit)
+            }
+            Some(QueueItem::Track(hit)) => hit.cover_url.clone(),
+            _ => None,
+        };
+    }
+
     fn show_lyrics(&mut self) {
         if self.wants_lyrics() {
             self.state.lyrics = match self.state.current() {
@@ -862,6 +903,7 @@ impl Worker {
         self.state.source = None;
         self.state.spectrum.fill(0.0);
         self.show_lyrics();
+        self.show_cover();
     }
 
     fn successor(&self, natural: bool) -> Option<usize> {
@@ -924,6 +966,10 @@ impl Worker {
             self.preloaded = Some((next, self.acquire(next, Duration::ZERO)));
             if self.wants_lyrics() {
                 self.lyrics.get(&self.sdk, &self.state.queue[next]);
+            }
+            if let (true, QueueItem::Track(hit)) = (self.state.find_covers, &self.state.queue[next])
+            {
+                self.covers.get(&self.sdk, hit);
             }
         }
         if !overlap.is_zero()

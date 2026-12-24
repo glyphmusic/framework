@@ -61,9 +61,11 @@ use std::time::Duration;
 
 fn open_player() -> Result<Player, PlayerError> {
     Player::builder()
-        .online()                       // four catalogs and LRCLIB lyrics
+        .online()                       // catalogs, lyrics, artists and covers
+        .app_name("MyApp/1.0")          // how your app introduces itself
         .youtube()                      // songs that no catalog has
         .lyrics()                       // load lyrics for every track
+        .covers()                       // find missing covers
         .preload(Preload::Immediately)  // instant skipping
         .crossfade(Duration::from_secs(4))
         .volume(0.5)
@@ -87,7 +89,10 @@ Read `state()` on each render or use `subscribe()` for a Tokio watch receiver. C
 | Prepare a song on hover | `player.prepare(hit)` |
 | Preload the next track | `player.set_preload(Preload::Immediately)`, `Preload::Ahead(duration)` or `Preload::Off` |
 | Show lyrics | `player.set_lyrics(true)`, then read `state.lyrics` and `state.lyric_line()` |
-| Play a song known by name | `player.play(Hit::song(artist, title))` with a fallback such as YouTube |
+| Play a song known by name | `player.play(Hit::song(artist, title))` |
+| Find artists and albums | `player.find_artists(query)`, `player.find_albums(query)` |
+| Open an artist or album | `player.artist(name)`, `player.album_songs(&album)` |
+| Show and pick covers | `state.cover_url`, `player.find_covers(&hit)` |
 | Stop and clear the queue | `player.stop()` |
 
 Use `state.queue`, `index`, `duration`, `volume`, `source` and the 32 values in `spectrum` for the player view. Position follows frames consumed by the mixer. Hardware latency is additional. Files use the filename as the title and seek through the Glyph decoder. Built-in catalogs and YouTube jump to the requested position with HTTP ranges. MP3 files are still downloaded up to that point. Custom streams without `AudioStream::seek_to` reopen and decode up to it. If the output device disappears, playback continues on the default device. A failed track remains selected with `Status::Failed` and `state.error`. Call `resume()` to retry or `next()` to skip. Dropping the last handle stops playback.
@@ -116,7 +121,63 @@ By default the next track is found, opened and buffered ten seconds before the c
 
 `player.prepare(item)` opens any single song in advance, for example while the pointer rests on a search result. Playing the same item within two minutes uses that connection. In one live check with a catalog MP3, playback began 7 ms after the click instead of 664 ms.
 
-## Lyrics, covers and albums
+## Artists, albums and covers
+
+These calls return a `Lookup` at once and work in the background. Keep it in your view and read `get()` on each render. In async code use `ready().await`, in a command line tool `wait()`. Dropping it cancels the work.
+
+```rust
+use glyph_framework::{ArtistPage, Lookup, Player};
+
+struct ArtistView {
+    page: Lookup<Option<ArtistPage>>,
+}
+
+fn open_artist(player: &Player, name: &str) -> ArtistView {
+    ArtistView { page: player.artist(name) }
+}
+
+fn render_artist(player: &Player, view: &ArtistView) {
+    match view.page.get() {
+        None => println!("Loading"),
+        Some(Err(error)) => println!("{error}"),
+        Some(Ok(None)) => println!("Artist not found"),
+        Some(Ok(Some(page))) => {
+            println!("{} {:?}", page.artist.name, page.artist.image_url);
+            if let Some(biography) = &page.biography {
+                println!("{} ({})", biography.text, biography.url);
+            }
+            for album in &page.albums {
+                println!("{} {:?}", album.title, album.cover_url);
+            }
+            // On a click. The songs play like any search result.
+            player.play_queue(&page.top_songs);
+        }
+    }
+}
+```
+
+An `ArtistPage` has the image, number of fans, top songs, albums (newest first), related artists and a short biography. `player.artist(name)` accepts only an exact name apart from case, accents and punctuation. Open a result of `find_artists` or a related artist with `player.artist_page(&artist)`.
+
+Songs from an artist or album have no source yet. On playback Glyph searches every registered provider for the same recording and starts the first match. Most commercial music is only found with [YouTube](#songs-from-youtube) or your own provider.
+
+With `.covers()` or `player.set_find_covers(true)`, `state.cover_url` is filled for tracks without a cover or with only a video still. `player.find_covers(&hit)` lists all matches for a cover picker. `image_url(url, ImageSize::Small)` turns a cover or artist image into another size.
+
+| Service in `online` | Supplies |
+| --- | --- |
+| `Deezer` | Artists, images, fans, albums, songs and covers. Metadata only, no audio |
+| `ITunes` | Covers, about 20 requests a minute |
+| `MusicBrainz` | Covers from the Cover Art Archive, one request a second. Often slow |
+| `Wikipedia` | Biographies in the language set with `.language("de")`, else in English. Link the article, the text is CC BY-SA |
+
+`.online()` registers all four. None needs a key, but each has terms of use, and images belong to their owners. Check them before you ship, especially in a commercial app. For your own service implement `InfoProvider` and call `sdk.register_info(service)`. The [artist example](examples/artist.rs) prints a whole page.
+
+```sh
+cargo run --locked --features app --example artist -- "Artist" de
+```
+
+Any other request runs the same way without a runtime, such as `player.lookup(|sdk| async move { sdk.lyrics(&hit).await })`.
+
+## Lyrics
 
 With `.lyrics()` or `player.set_lyrics(true)`, the player loads lyrics for the current and the preloaded track.
 
@@ -150,8 +211,6 @@ fn render_lyrics(state: &PlayerState) {
 
 All sources are asked at the same time. The first synced text wins, then plain text in registration order. Without a player, call `sdk.lyrics(&hit).await?` or run the [lyrics example](examples/lyrics.rs). Lyrics are usually protected by copyright. Check that your app may show them.
 
-`hit.cover_url` and `hit.album` are filled where a catalog supplies them. YouTube has both for songs, the Internet Archive has a cover.
-
 ## Songs from YouTube
 
 `online::YouTube` finds songs through YouTube Music's search and resolves their audio with [r-dlp](https://github.com/glyphmusic/r-dlp). It needs no account, API key or external program and saves no media file. The feature is separate from `app`, so nothing contacts YouTube unless you enable and register it.
@@ -162,7 +221,7 @@ glyph-framework = { git = "https://github.com/glyphmusic/framework", branch = "m
 
 `Player::online_with_youtube()?` and `.youtube()` in the builder register it as a fallback. For your own provider list, choose one of these.
 
-* `sdk.register_fallback(YouTube::new()?, config)?` fetches only what is missing. A search asks YouTube only while no playable hit has the full title from the query, once the catalogs have finished or taken 800 ms. If every known source of a hit fails to start, the same recording is looked up there too. This also works for `Hit::song(artist, title)` from your own library.
+* `sdk.register_fallback(YouTube::new()?, config)?` fetches only what is missing. A search asks YouTube only while no playable hit has the full title from the query, once the catalogs have finished or taken 800 ms. If every known source of a hit fails to start, the same recording is looked up there too. `Hit::song(artist, title)` from your own library is looked up everywhere.
 * `sdk.register(YouTube::new()?, config)?` searches YouTube every time.
 
 `register_fallback` accepts any provider. Fallbacks always rank behind regular providers. YouTube gives some anonymous sessions only the first megabyte of each song. The provider checks this before playback and reports the source as failed. If direct audio is unavailable, the managed player shows the official YouTube widget instead, without crossfade, equalizer or spectrum. PCM callers get a `StartError`. The provider has no native URL for `PlayerController`, live streams are left out and only the first search page has results. YouTube can change its private endpoints at any time. You are responsible for the rights to the music and for following YouTube's terms.

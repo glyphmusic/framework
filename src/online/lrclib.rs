@@ -22,7 +22,7 @@ pub struct LrcLib {
 
 impl LrcLib {
     pub fn new() -> Result<Self, ProviderError> {
-        Self::with_user_agent("rust-music-player")
+        Self::with_user_agent(super::info::DEFAULT_AGENT)
     }
 
     /// LRCLIB asks apps to identify themselves, such as `MyApp/1.0`.
