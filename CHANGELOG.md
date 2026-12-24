@@ -1,22 +1,23 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-24)
 
-* Set up a player in one chain with `Player::builder()`, including catalogs, YouTube, lyrics, preloading, crossfade and volume.
-* Show lyrics with `player.set_lyrics(true)`. Synced lines come from LRCLIB or a `.lrc` file, plain text from YouTube Music. `state.lyric_line()` is the line sung right now.
-* Choose when the next track is loaded with `player.set_preload`, and open any song in advance with `player.prepare`.
-* Edit the queue with `play_next`, `move_item`, `remove` and `shuffle` while music plays.
+* Set up a player in one chain with `Player::builder()`, including catalogs, YouTube, lyrics, covers, preloading, crossfade and volume.
+* Fetch songs that no catalog has from YouTube with the optional `youtube` feature. YouTube gives some sessions only the start of each song. The player then shows the official widget.
 * Find artists and albums with `player.find_artists` and `player.find_albums`. An artist page has the image, fans, top songs, albums, related artists and a biography.
 * Play whole albums and artist songs. A song known only by name, such as `Hit::song(artist, title)`, is looked up with every provider.
 * Show covers with `state.cover_url`, find missing ones with `.covers()`, list choices with `player.find_covers` and change the size with `image_url`.
+* Show lyrics with `player.set_lyrics(true)`. Synced lines come from LRCLIB or a `.lrc` file, plain text from YouTube Music. `state.lyric_line()` is the line sung right now.
+* Choose when the next track is loaded with `player.set_preload`, and open any song in advance with `player.prepare`. By default the next track is ready ten seconds early.
+* Edit the queue with `play_next`, `move_item`, `remove` and `shuffle` while music plays.
 * Run any request from a UI without an async runtime through `Lookup`.
-* Read `cover_url` and `album` on tracks and hits.
-* **Changed for custom providers.** `Track` and `Hit` have two new fields. Add `..Default::default()` where you build them.
-* Fetch songs that no catalog has from YouTube with the optional `youtube` feature and `Player::online_with_youtube()`. The official widget steps in if direct audio is unavailable.
-* Register any provider as a fallback with `Framework::register_fallback`. It is asked only for missing songs and after every known source of a recording failed.
 * Jump within catalog songs through HTTP ranges instead of decoding everything before the position again. Custom streams can implement `AudioStream::seek_to`.
-* Start the next source alongside one that takes longer than 2.5 seconds, and prepare the next track ten seconds early even without a crossfade.
+* Start the next source alongside one that takes longer than 2.5 seconds. Register any provider for missing songs with `Framework::register_fallback`.
 * Resume dropped downloads, reopen a broken stream when there is no other source, skip damaged packets and continue on the default output after a device is lost.
+
+**Update from 0.3.0.** `Track` and `Hit` have the new fields `album` and `cover_url`. Add `..Default::default()` where you build them. `PlayerError` has a new `Registration` variant.
+
+See the [v0.4.0 setup guide](https://github.com/glyphmusic/framework/blob/v0.4.0/README.md#build-a-player) and the [artist](https://github.com/glyphmusic/framework/blob/v0.4.0/examples/artist.rs), [lyrics](https://github.com/glyphmusic/framework/blob/v0.4.0/examples/lyrics.rs) and [YouTube](https://github.com/glyphmusic/framework/blob/v0.4.0/examples/youtube.rs) examples.
 
 ## 0.3.0 (2026-12-15)
 

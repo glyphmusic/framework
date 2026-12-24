@@ -6,11 +6,11 @@ A Rust music SDK with a background player for apps. Bind your UI to one snapshot
 
 ## Build a player
 
-Add Glyph Framework v0.3.0 to your app's Cargo manifest. The `app` feature includes the player and all four online catalogs.
+Add Glyph Framework v0.4.0 to your app's Cargo manifest. The `app` feature includes the player and all four online catalogs.
 
 ```toml
 [dependencies]
-glyph-framework = { git = "https://github.com/glyphmusic/framework", tag = "v0.3.0", features = ["app"] }
+glyph-framework = { git = "https://github.com/glyphmusic/framework", tag = "v0.4.0", features = ["app"] }
 ```
 
 Keep a `Player` in your app state. The handle can be cloned for other windows. A local player needs only the `engine` feature.
@@ -216,7 +216,7 @@ All sources are asked at the same time. The first synced text wins, then plain t
 `online::YouTube` finds songs through YouTube Music's search and resolves their audio with [r-dlp](https://github.com/glyphmusic/r-dlp). It needs no account, API key or external program and saves no media file. The feature is separate from `app`, so nothing contacts YouTube unless you enable and register it.
 
 ```toml
-glyph-framework = { git = "https://github.com/glyphmusic/framework", branch = "main", features = ["app", "youtube"] }
+glyph-framework = { git = "https://github.com/glyphmusic/framework", tag = "v0.4.0", features = ["app", "youtube"] }
 ```
 
 `Player::online_with_youtube()?` and `.youtube()` in the builder register it as a fallback. For your own provider list, choose one of these.
@@ -356,7 +356,7 @@ For the lower-level search and PCM API, pin the Git tag in your Cargo manifest. 
 
 ```toml
 [dependencies]
-glyph-framework = { git = "https://github.com/glyphmusic/framework", tag = "v0.3.0" }
+glyph-framework = { git = "https://github.com/glyphmusic/framework", tag = "v0.4.0" }
 tokio = { version = "1", features = ["rt", "macros", "time"] }
 ```
 
